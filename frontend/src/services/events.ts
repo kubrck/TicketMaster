@@ -60,3 +60,8 @@ export async function createEvent(
   const response = await api.post<Event>('/events', event);
   return response.data;
 }
+
+// Without force the API answers 409 (status on the error) if tickets were sold.
+export async function deleteEvent(id: string, force = false): Promise<void> {
+  await api.delete(`/events/${id}`, { params: force ? { force: true } : {} });
+}

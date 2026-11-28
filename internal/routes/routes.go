@@ -106,6 +106,7 @@ func SetupRoutes(
 
 	events := protected.Group("/events")
 	events.POST("", authMiddleware.RequireAdmin(), eventHandler.CreateEvent)
+	events.DELETE("/:id", authMiddleware.RequireAdmin(), eventHandler.DeleteEvent)
 
 	bookings := protected.Group("/bookings")
 	bookings.POST(

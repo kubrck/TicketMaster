@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"event-ticketing-system/internal/database"
@@ -102,6 +103,49 @@ func (h *EventHandler) GetEvent(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, event)
+}
+
+// DeleteEvent godoc
+// @Summary      Delete an event (admin only)
+// @Description  Deletes an event with its seats and bookings. Refuses with 409 if tickets were sold, unless force=true.
+// @Tags         events
+// @Security     BearerAuth
+// @Param        id path string true "Event ID" format(uuid)
+// @Param        force query bool false "Delete even if tickets were sold"
+// @Success      204
+// @Failure      400 {object} map[string]string "Invalid event ID"
+// @Failure      403 {object} map[string]string "Forbidden - Admin only"
+// @Failure      404 {object} map[string]string "Event not found"
+// @Failure      409 {object} map[string]interface{} "Event has sold tickets"
+// @Router       /events/{id} [delete]
+func (h *EventHandler) DeleteEvent(c *gin.Context) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event ID"})
+		return
+	}
+
+	sold, err := h.eventService.DeleteEvent(c.Request.Context(), id, c.Query("force") == "true")
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrEventNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
+		case errors.Is(err, services.ErrEventHasSales):
+			tickets := "tickets"
+			if sold == 1 {
+				tickets = "ticket"
+			}
+			c.JSON(http.StatusConflict, gin.H{
+				"error":        fmt.Sprintf("%d %s already sold; deleting removes those purchases", sold, tickets),
+				"sold_tickets": sold,
+			})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete event"})
+		}
+		return
+	}
+
+	c.Status(http.StatusNoContent)
 }
 
 // ListEvents godoc

@@ -25,6 +25,7 @@ const (
 var (
 	ErrEventNotFound = errors.New("event not found")
 	ErrVenueNotFound = errors.New("venue not found")
+	ErrEventHasSales = errors.New("event has sold tickets")
 )
 
 // EventService handles event-related business logic.
@@ -112,6 +113,22 @@ func (s *EventService) ListEvents(ctx context.Context) ([]*models.Event, error) 
 		return nil, fmt.Errorf("list events: %w", err)
 	}
 	return events, nil
+}
+
+// DeleteEvent deletes an event with its seats and bookings. Without force it refuses
+// when tickets were sold (ErrEventHasSales, with the count).
+func (s *EventService) DeleteEvent(ctx context.Context, id uuid.UUID, force bool) (soldTickets int, err error) {
+	sold, err := s.eventRepo.Delete(id, force)
+	switch {
+	case errors.Is(err, repository.ErrEventNotFound):
+		return 0, ErrEventNotFound
+	case errors.Is(err, repository.ErrEventHasSales):
+		return sold, ErrEventHasSales
+	case err != nil:
+		return 0, fmt.Errorf("delete event: %w", err)
+	}
+	s.invalidateEventCache(ctx, id)
+	return 0, nil
 }
 
 // SeatsSummary contains aggregated counts of seats by status.

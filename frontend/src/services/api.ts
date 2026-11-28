@@ -57,7 +57,8 @@ api.interceptors.response.use(
                     error.response?.data?.message || 
                     'An unexpected error occurred';
     
-    return Promise.reject(new Error(message));
+    // keep the status so callers can tell e.g. a 409 conflict from other failures
+    return Promise.reject(Object.assign(new Error(message), { status: error.response?.status }));
   }
 );
 

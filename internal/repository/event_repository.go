@@ -13,6 +13,7 @@ import (
 
 var (
 	ErrEventNotFound = errors.New("event not found")
+	ErrEventHasSales = errors.New("event has sold tickets")
 )
 
 type EventRepository struct{}
@@ -155,4 +156,35 @@ func (r *EventRepository) IncrementAvailableSeats(eventID uuid.UUID) error {
 
 	_, err := database.DB.Exec(query, eventID)
 	return err
+}
+
+// Delete removes an event; its seats and bookings go with it (ON DELETE CASCADE).
+// Unless force is set it refuses when tickets were sold, returning ErrEventHasSales
+// and the number sold, because deleting would erase customers' purchases.
+// shortcut: a purchase committing mid-delete is not re-checked; lock the event row if deletes get busy.
+func (r *EventRepository) Delete(id uuid.UUID, force bool) (soldTickets int, err error) {
+	res, err := database.DB.Exec(`
+		DELETE FROM events e
+		WHERE e.id = $1
+		  AND ($2 OR NOT EXISTS (SELECT 1 FROM bookings b WHERE b.event_id = e.id AND b.status = 'purchased'))
+	`, id, force)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		return 0, nil
+	}
+
+	var exists bool
+	err = database.DB.QueryRow(`
+		SELECT EXISTS (SELECT 1 FROM events WHERE id = $1),
+		       (SELECT count(*) FROM bookings WHERE event_id = $1 AND status = 'purchased')
+	`, id).Scan(&exists, &soldTickets)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, ErrEventNotFound
+	}
+	return soldTickets, ErrEventHasSales
 }

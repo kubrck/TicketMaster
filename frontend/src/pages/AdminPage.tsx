@@ -9,7 +9,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { createEvent, createVenue, getVenues } from '@/services/events';
+import { createEvent, createVenue, deleteEvent, getEvents, getVenues } from '@/services/events';
 import { Button, Input, Card } from '@/components/ui';
 import type { Event } from '@/types';
 import inputStyles from '@/components/ui/Input.module.css';
@@ -24,6 +24,7 @@ export function AdminPage() {
   const [createdEvent, setCreatedEvent] = useState<Event | null>(null);
 
   const { data: venues = [] } = useQuery({ queryKey: ['venues'], queryFn: getVenues });
+  const { data: events = [] } = useQuery({ queryKey: ['events'], queryFn: getEvents });
   const selectedVenueId = venueId || venues[0]?.id || '';
   const selectedVenue = venues.find(v => v.id === selectedVenueId);
 
@@ -156,6 +157,74 @@ export function AdminPage() {
           </Card.Content>
         </Card>
       </div>
+
+      <Card className={`${styles.card} ${styles.eventsCard}`}>
+        <Card.Header>
+          <Card.Title>3. Events</Card.Title>
+          <Card.Description>
+            Deleting removes the event with its seats and bookings. If tickets were sold, you’ll be asked again.
+          </Card.Description>
+        </Card.Header>
+        <Card.Content>
+          {events.length === 0 ? (
+            <p className={styles.empty}>No events yet.</p>
+          ) : (
+            <ul className={styles.eventList}>
+              {events.map(event => <EventAdminRow key={event.id} event={event} />)}
+            </ul>
+          )}
+        </Card.Content>
+      </Card>
     </div>
+  );
+}
+
+// Inline two-step delete (no browser confirm dialog). A 409 means tickets were sold:
+// show the server's count and require a second, explicit "Delete anyway".
+function EventAdminRow({ event }: { event: Event }) {
+  const queryClient = useQueryClient();
+  const [step, setStep] = useState<'idle' | 'confirm' | 'force'>('idle');
+  const [message, setMessage] = useState('');
+
+  const mutation = useMutation({
+    mutationFn: (force: boolean) => deleteEvent(event.id, force),
+    onSuccess: () => {
+      queryClient.removeQueries({ queryKey: ['event', event.id] });
+      queryClient.removeQueries({ queryKey: ['seats', event.id] });
+      queryClient.invalidateQueries({ queryKey: ['events'] });
+      queryClient.invalidateQueries({ queryKey: ['myBookings'] });
+    },
+    onError: (err: Error & { status?: number }) => {
+      setMessage(err.message);
+      setStep(err.status === 409 ? 'force' : 'idle');
+    },
+  });
+
+  const cancel = () => { setStep('idle'); setMessage(''); };
+
+  return (
+    <li className={styles.eventRow}>
+      <div className={styles.eventInfo}>
+        <Link to={`/events/${event.id}`} className={styles.link}>{event.title}</Link>
+        <p className={styles.eventMeta}>
+          {new Date(event.event_date).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
+          {' · '}{event.available_seats} of {event.total_seats} seats left
+        </p>
+        {message && <p className={styles.rowError} role="alert">{message}</p>}
+      </div>
+      <div className={styles.rowActions}>
+        {step === 'idle' && (
+          <Button variant="outline" size="sm" onClick={() => setStep('confirm')}>Delete</Button>
+        )}
+        {step !== 'idle' && (
+          <>
+            <Button variant="ghost" size="sm" onClick={cancel} disabled={mutation.isPending}>Cancel</Button>
+            <Button variant="danger" size="sm" isLoading={mutation.isPending} onClick={() => mutation.mutate(step === 'force')}>
+              {step === 'force' ? 'Delete anyway' : 'Confirm delete'}
+            </Button>
+          </>
+        )}
+      </div>
+    </li>
   );
 }
