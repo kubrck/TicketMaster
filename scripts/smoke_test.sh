@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # End-to-end smoke test: ./scripts/smoke_test.sh [base_url]   (default http://localhost:8080)
-# Needs DATABASE_URL (from .env) only to promote the demo admin, since no API creates the first admin.
+# Needs DATABASE_URL (from .env) to promote a temporary admin (no API creates the first admin)
+# and to remove everything the run created when it exits.
 set -uo pipefail
 BASE=${1:-http://localhost:8080}
 cd "$(dirname "$0")/.." && set -a && . ./.env && set +a
-# Fresh admin per run, demoted on exit: its password is public, so it must never stay admin.
-ADMIN_EMAIL="smoke-admin-$RANDOM$RANDOM@example.com"; PASS=${DEMO_PASSWORD:-demo1234}
-demote() { psql "$DATABASE_URL" -qtAc "UPDATE users SET role='user' WHERE email='$ADMIN_EMAIL'" >/dev/null; }
-trap demote EXIT
+# Fresh admin per run. Its password is public, so on exit it is deleted along with the run's
+# venue (cascades to the event, seats and bookings) and test users, even if a check fails.
+RUN="smoke$RANDOM$RANDOM"; ADMIN_EMAIL="$RUN-admin@example.com"; PASS=${DEMO_PASSWORD:-demo1234}
+VENUE=""
+cleanup() {
+  [ -n "$VENUE" ] && [ "$VENUE" != null ] && psql "$DATABASE_URL" -qtAc "DELETE FROM venues WHERE id='$VENUE'" >/dev/null
+  psql "$DATABASE_URL" -qtAc "DELETE FROM users WHERE email LIKE '$RUN-%@example.com'" >/dev/null
+}
+trap cleanup EXIT
 fails=0
 check() { if [ "$2" = "$3" ]; then echo "  PASS  $1"; else echo "  FAIL  $1 (expected $3, got $2)"; fails=$((fails+1)); fi; }
 req() { curl -s -o /tmp/smoke_body -w '%{http_code}' -H 'Content-Type: application/json' "$@"; }
@@ -31,13 +37,13 @@ check "list events (public)" "$(req "$BASE/api/events")" 200
 check "event seats (public)" "$(req "$BASE/api/events/$EVENT/seats")" 200
 SEAT=$(jq -r '(.seats // .)[0].seat_number' /tmp/smoke_body)
 
-U1="user1-$RANDOM@example.com"; U2="user2-$RANDOM@example.com"
+U1="$RUN-user1@example.com"; U2="$RUN-user2@example.com"
 signup "$U1" "User One"; T1=$(login "$U1"); signup "$U2" "User Two"; T2=$(login "$U2")
 
 # 10 users race for the same seat: exactly one must win
-for i in $(seq 1 10); do signup "race$i-$EVENT@example.com" "Racer $i"; done
+for i in $(seq 1 10); do signup "$RUN-race$i@example.com" "Racer $i"; done
 for i in $(seq 1 10); do
-  T=$(login "race$i-$EVENT@example.com")
+  T=$(login "$RUN-race$i@example.com")
   curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
     -X POST "$BASE/api/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT\"}" &
 done > /tmp/smoke_race; wait
@@ -58,5 +64,11 @@ check "replay returns identical response" "$([ "$first" = "$(cat /tmp/smoke_body
 check "my-bookings" "$(req -H "Authorization: Bearer $T1" "$BASE/api/bookings/my-bookings")" 200
 check "booking is purchased" "$(jq -r '[.[] | select(.id=="'"$BOOKING"'")][0].status' /tmp/smoke_body)" purchased
 check "non-admin cannot create venue" "$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/venues" -d '{"name":"x","address":"x","capacity":1}')" 403
+code=$(req -H "Authorization: Bearer $T2" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
+check "another user's same key is not replayed" "$([ "$code" != 200 ] && ! grep -q "$BOOKING" /tmp/smoke_body && echo ok)" ok
+check "non-admin cannot delete event" "$(req -H "Authorization: Bearer $T1" -X DELETE "$BASE/api/events/$EVENT")" 403
+check "delete event with a sale is refused" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/events/$EVENT")" 409
+check "forced delete removes it" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/events/$EVENT?force=true")" 204
+check "deleted event is gone" "$(req "$BASE/api/events/$EVENT")" 404
 
 echo; [ $fails -eq 0 ] && echo "ALL PASSED" || echo "$fails FAILED"; exit $fails

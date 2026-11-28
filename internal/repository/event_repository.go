@@ -22,7 +22,16 @@ func NewEventRepository() *EventRepository {
 	return &EventRepository{}
 }
 
+// Create inserts the event and its seats in one transaction, so an event never exists
+// without seats. Seats are generated 10 per row (R1-S1..R1-S10, R2-S1, ...) in a single
+// set-based INSERT. available_seats is stored for the schema but computed on every read.
 func (r *EventRepository) Create(event *models.Event) error {
+	tx, err := database.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	query := `
 		INSERT INTO
 		events (id, venue_id, title, description, event_date, ticket_price, total_seats, available_seats, created_by, created_at, updated_at)
@@ -36,7 +45,7 @@ func (r *EventRepository) Create(event *models.Event) error {
 	event.UpdatedAt = now
 	event.AvailableSeats = event.TotalSeats
 
-	err := database.DB.QueryRow(
+	err = tx.QueryRow(
 		query,
 		event.ID,
 		event.VenueID,
@@ -50,14 +59,25 @@ func (r *EventRepository) Create(event *models.Event) error {
 		event.CreatedAt,
 		event.UpdatedAt,
 	).Scan(&event.ID, &event.CreatedAt, &event.UpdatedAt)
+	if err != nil {
+		return err
+	}
 
-	return err
+	if _, err := tx.Exec(`
+		INSERT INTO seats (event_id, seat_number, status)
+		SELECT $1, 'R' || ((n - 1) / 10 + 1) || '-S' || ((n - 1) % 10 + 1), 'available'
+		FROM generate_series(1, $2) AS n
+	`, event.ID, event.TotalSeats); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 func (r *EventRepository) FindByID(id uuid.UUID) (*models.Event, error) {
 	query := `
 		SELECT 
-		id, venue_id, title, description, event_date, ticket_price, total_seats, available_seats, created_by, created_at, updated_at
+		id, venue_id, title, COALESCE(description, '') AS description, event_date, ticket_price, total_seats, (SELECT count(*) FROM seats s WHERE s.event_id = events.id AND s.status = 'available') AS available_seats, created_by, created_at, updated_at
 		FROM events
 		WHERE id = $1
 	`
@@ -90,7 +110,7 @@ func (r *EventRepository) FindByID(id uuid.UUID) (*models.Event, error) {
 
 func (r *EventRepository) ListAll() ([]*models.Event, error) {
 	query := `
-		SELECT id, venue_id, title, description, event_date, ticket_price, total_seats, available_seats, created_by, created_at, updated_at
+		SELECT id, venue_id, title, COALESCE(description, '') AS description, event_date, ticket_price, total_seats, (SELECT count(*) FROM seats s WHERE s.event_id = events.id AND s.status = 'available') AS available_seats, created_by, created_at, updated_at
 		FROM events
 		ORDER BY event_date ASC
 	`
@@ -123,39 +143,6 @@ func (r *EventRepository) ListAll() ([]*models.Event, error) {
 	}
 
 	return events, rows.Err()
-}
-
-func (r *EventRepository) DecrementAvailableSeats(eventID uuid.UUID) error {
-	query := `
-		UPDATE events
-		SET available_seats = available_seats - 1,
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1 AND available_seats > 0
-		RETURNING available_seats
-	`
-
-	var availableSeats int
-	err := database.DB.QueryRow(query, eventID).Scan(&availableSeats)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return errors.New("no available seats")
-		}
-		return err
-	}
-
-	return nil
-}
-
-func (r *EventRepository) IncrementAvailableSeats(eventID uuid.UUID) error {
-	query := `
-		UPDATE events
-		SET available_seats = available_seats + 1,
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`
-
-	_, err := database.DB.Exec(query, eventID)
-	return err
 }
 
 // Delete removes an event; its seats and bookings go with it (ON DELETE CASCADE).

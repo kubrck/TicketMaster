@@ -24,6 +24,9 @@ func SetupRoutes(
 ) *gin.Engine {
 	gin.SetMode(cfg.Server.GinMode)
 	router := gin.New()
+	// Render runs behind Cloudflare, which sets CF-Connecting-IP to the real client IP and
+	// overwrites any client-sent value. X-Forwarded-For alone can be forged to dodge rate limits.
+	router.TrustedPlatform = gin.PlatformCloudflare
 	router.Use(gin.Recovery())
 	router.Use(middleware.RequestID())
 	router.Use(middleware.AccessLog())

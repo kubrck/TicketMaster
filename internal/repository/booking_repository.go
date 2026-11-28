@@ -80,24 +80,13 @@ func (r *BookingRepository) CreateReservation(userID, eventID uuid.UUID, seatNum
 	}
 	defer tx.Rollback()
 
+	// Plain read, no lock: seats left is counted from the seats table, so reservations
+	// for different seats of the same event never wait on each other.
 	var ticketPrice float64
-	err = tx.QueryRow(`
-		UPDATE events
-		SET available_seats = available_seats - 1,
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1 AND available_seats > 0
-		RETURNING ticket_price
-	`, eventID).Scan(&ticketPrice)
+	err = tx.QueryRow(`SELECT ticket_price FROM events WHERE id = $1`, eventID).Scan(&ticketPrice)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			exists, existsErr := r.eventExistsTx(tx, eventID)
-			if existsErr != nil {
-				return nil, existsErr
-			}
-			if !exists {
-				return nil, ErrEventNotFound
-			}
-			return nil, ErrNoAvailableSeats
+			return nil, ErrEventNotFound
 		}
 		return nil, err
 	}
@@ -389,15 +378,6 @@ func (r *BookingRepository) RevertFailedPurchase(id uuid.UUID) (*models.Booking,
 		return nil, err
 	}
 
-	if _, err := tx.Exec(`
-		UPDATE events
-		SET available_seats = available_seats + 1,
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`, booking.EventID); err != nil {
-		return nil, err
-	}
-
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -541,15 +521,6 @@ func (r *BookingRepository) releaseReservation(id uuid.UUID, status models.Booki
 		SET status = $1, reserved_at = NULL, reserved_until = NULL
 		WHERE id = $2
 	`, models.SeatStatusAvailable, booking.SeatID); err != nil {
-		return nil, err
-	}
-
-	if _, err := tx.Exec(`
-		UPDATE events
-		SET available_seats = available_seats + 1,
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`, booking.EventID); err != nil {
 		return nil, err
 	}
 

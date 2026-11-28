@@ -91,12 +91,16 @@ func TestReserveSeatConcurrentBuyers(t *testing.T) {
 		t.Fatalf("want 1 winner and %d rejected, got %d winners and %d rejected", buyers-1, wins, taken)
 	}
 
-	// The database must agree: one active booking, R1-S1 held, R1-S2 untouched,
-	// and available_seats decremented exactly once despite 49 rolled-back attempts.
-	var activeBookings, availableSeats int
+	// The database must agree: one active booking, R1-S1 held, R1-S2 untouched, and the
+	// event (seats left is computed from the seats table) shows exactly one seat left.
+	var activeBookings int
 	var s1, s2 string
 	mustScan(t, database.DB.QueryRow(`SELECT count(*) FROM bookings WHERE event_id = $1 AND status IN ('reserved', 'purchased')`, eventID), &activeBookings)
-	mustScan(t, database.DB.QueryRow(`SELECT available_seats FROM events WHERE id = $1`, eventID), &availableSeats)
+	event, err := repository.NewEventRepository().FindByID(eventID)
+	if err != nil {
+		t.Fatalf("find event: %v", err)
+	}
+	availableSeats := event.AvailableSeats
 	mustScan(t, database.DB.QueryRow(`SELECT status FROM seats WHERE event_id = $1 AND seat_number = 'R1-S1'`, eventID), &s1)
 	mustScan(t, database.DB.QueryRow(`SELECT status FROM seats WHERE event_id = $1 AND seat_number = 'R1-S2'`, eventID), &s2)
 	if activeBookings != 1 || availableSeats != 1 || s1 != "reserved" || s2 != "available" {

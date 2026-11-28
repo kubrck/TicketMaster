@@ -49,8 +49,10 @@ func (m *IdempotencyMiddleware) IdempotencyKey() gin.HandlerFunc {
 			return
 		}
 
-		cacheKey := fmt.Sprintf("%s%s", idempotencyKeyPrefix, idempotencyKey)
-		lockKey := fmt.Sprintf("%s%s", idempotencyLockPrefix, idempotencyKey)
+		// Scope keys to the caller: the same key from another user must never replay this user's response.
+		userID, _ := c.Get("user_id")
+		cacheKey := fmt.Sprintf("%s%v:%s", idempotencyKeyPrefix, userID, idempotencyKey)
+		lockKey := fmt.Sprintf("%s%v:%s", idempotencyLockPrefix, userID, idempotencyKey)
 		lockAcquired := false
 
 		if m.redis != nil {

@@ -78,10 +78,6 @@ func (s *EventService) CreateEvent(ctx context.Context, req *models.CreateEventR
 		return nil, fmt.Errorf("create event: %w", err)
 	}
 
-	if err := s.seatRepo.CreateBulkSeats(event.ID, req.TotalSeats); err != nil {
-		return nil, fmt.Errorf("create seats: %w", err)
-	}
-
 	s.invalidateEventCache(ctx, event.ID)
 
 	return event, nil

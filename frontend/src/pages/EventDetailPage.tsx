@@ -36,16 +36,38 @@ export function EventDetailPage() {
   });
 
   // Live seat map: the server pushes a seat_update whenever a seat on this event changes.
-  // shortcut: no reconnect on drop, the 30 s refetch covers it; add backoff reconnect if that's too slow.
+  // If the socket drops (e.g. the free server sleeps), reconnect with backoff: 1 s, 2 s, 4 s … 30 s.
   useEffect(() => {
     if (!id) return;
-    const ws = new WebSocket(WS_URL);
-    ws.onopen = () => ws.send(JSON.stringify({ type: 'subscribe', event_id: id }));
-    ws.onmessage = () => {
+    let ws: WebSocket;
+    let retryTimer: ReturnType<typeof setTimeout>;
+    let attempt = 0;
+    let stopped = false;
+
+    const refresh = () => {
       queryClient.invalidateQueries({ queryKey: ['seats', id] });
       queryClient.invalidateQueries({ queryKey: ['event', id] });
     };
-    return () => ws.close();
+    const connect = () => {
+      ws = new WebSocket(WS_URL);
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: 'subscribe', event_id: id }));
+        if (attempt > 0) refresh(); // catch up on changes missed while disconnected
+        attempt = 0;
+      };
+      ws.onmessage = refresh;
+      ws.onclose = () => {
+        if (stopped) return;
+        retryTimer = setTimeout(connect, Math.min(30_000, 1000 * 2 ** attempt++));
+      };
+    };
+
+    connect();
+    return () => {
+      stopped = true;
+      clearTimeout(retryTimer);
+      ws.close();
+    };
   }, [id, queryClient]);
 
   const reserveMutation = useMutation({

@@ -56,7 +56,11 @@ export async function getBooking(id: string): Promise<Booking> {
  * Complete a purchase for a booking
  */
 export async function purchaseBooking(data: PurchaseRequest): Promise<Booking> {
-  const response = await api.post<Booking>('/bookings/purchase', data);
+  // One key per booking: a retried or double-submitted purchase replays the first result
+  // instead of being processed twice (the server scopes keys to the logged-in user).
+  const response = await api.post<Booking>('/bookings/purchase', data, {
+    headers: { 'Idempotency-Key': `purchase-${data.booking_id}` },
+  });
   return response.data;
 }
 
