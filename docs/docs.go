@@ -202,6 +202,25 @@ const docTemplate = `{
                         }
                     }
                 }
+            },
+            "delete": {
+                "security": [{"BearerAuth": []}],
+                "description": "Deletes an event with its seats and bookings. Refuses with 409 when tickets were sold, unless force=true.",
+                "produces": ["application/json"],
+                "tags": ["events"],
+                "summary": "Delete an event (admin only)",
+                "parameters": [
+                    {"type": "string", "description": "Event ID", "name": "id", "in": "path", "required": true},
+                    {"type": "boolean", "description": "Delete even if tickets were sold", "name": "force", "in": "query"}
+                ],
+                "responses": {
+                    "204": {"description": "Deleted"},
+                    "400": {"description": "Invalid event ID", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "401": {"description": "Unauthorized", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "403": {"description": "Forbidden - Admin only", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "404": {"description": "Event not found", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "409": {"description": "Tickets already sold (sold_tickets in body); retry with force=true", "schema": {"type": "object", "additionalProperties": true}}
+                }
             }
         },
         "/events/{id}/seats": {
@@ -433,6 +452,77 @@ const docTemplate = `{
                             "$ref": "#/definitions/models.Venue"
                         }
                     }
+                }
+            }
+        },
+        "/venues/{id}": {
+            "get": {
+                "security": [{"BearerAuth": []}],
+                "produces": ["application/json"],
+                "tags": ["venues"],
+                "summary": "Get venue by ID (admin only)",
+                "parameters": [{"type": "string", "description": "Venue ID", "name": "id", "in": "path", "required": true}],
+                "responses": {
+                    "200": {"description": "OK", "schema": {"$ref": "#/definitions/models.Venue"}},
+                    "403": {"description": "Forbidden - Admin only", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "404": {"description": "Venue not found", "schema": {"type": "object", "additionalProperties": {"type": "string"}}}
+                }
+            }
+        },
+        "/bookings/bulk-reserve": {
+            "post": {
+                "security": [{"BearerAuth": []}],
+                "description": "Reserves up to 500 seats of one event in a single request.",
+                "consumes": ["application/json"],
+                "produces": ["application/json"],
+                "tags": ["bookings"],
+                "summary": "Reserve several seats",
+                "parameters": [{"description": "Event and seat numbers", "name": "request", "in": "body", "required": true,
+                    "schema": {"type": "object", "required": ["event_id", "seat_numbers"],
+                        "properties": {"event_id": {"type": "string", "format": "uuid"},
+                                       "seat_numbers": {"type": "array", "items": {"type": "string"}, "example": ["R1-S1", "R1-S2"]}}}}],
+                "responses": {
+                    "201": {"description": "Reserved", "schema": {"type": "array", "items": {"$ref": "#/definitions/models.Booking"}}},
+                    "400": {"description": "Invalid request", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "409": {"description": "A seat is not available", "schema": {"type": "object", "additionalProperties": {"type": "string"}}}
+                }
+            }
+        },
+        "/bookings/job/{job_id}": {
+            "get": {
+                "security": [{"BearerAuth": []}],
+                "description": "Status of an async booking or purchase job. Only used when Kafka is enabled (reserve/purchase then return 202 with a job_id).",
+                "produces": ["application/json"],
+                "tags": ["bookings"],
+                "summary": "Get async job status",
+                "parameters": [{"type": "string", "description": "Job ID", "name": "job_id", "in": "path", "required": true}],
+                "responses": {
+                    "200": {"description": "Job status (pending, processing, completed or failed)", "schema": {"type": "object", "additionalProperties": true}},
+                    "404": {"description": "Job not found", "schema": {"type": "object", "additionalProperties": {"type": "string"}}}
+                }
+            }
+        },
+        "/admin/queue-metrics": {
+            "get": {
+                "security": [{"BearerAuth": []}],
+                "description": "Kafka queue lengths, pending and dead-letter counts. Reports disabled when Kafka is off.",
+                "produces": ["application/json"],
+                "tags": ["admin"],
+                "summary": "Queue metrics (admin only)",
+                "responses": {
+                    "200": {"description": "OK", "schema": {"type": "object", "additionalProperties": true}},
+                    "403": {"description": "Forbidden - Admin only", "schema": {"type": "object", "additionalProperties": {"type": "string"}}}
+                }
+            }
+        },
+        "/ws": {
+            "get": {
+                "description": "WebSocket for live seat maps (no login needed; open it with a WebSocket client, not Try it out). After connecting, send {\"type\":\"subscribe\",\"event_id\":\"<uuid>\"}. The server then pushes {\"type\":\"seat_update\",\"event_id\":...,\"seat_id\":...,\"data\":{\"status\":\"reserved|sold|available\"}} whenever a seat of that event changes.",
+                "tags": ["realtime"],
+                "summary": "Live seat updates (WebSocket)",
+                "responses": {
+                    "101": {"description": "Switching Protocols (WebSocket upgrade)"},
+                    "400": {"description": "Not a WebSocket request"}
                 }
             }
         },
@@ -814,7 +904,7 @@ const docTemplate = `{
             "type": "apiKey",
             "name": "Authorization",
             "in": "header",
-            "description": "Enter your JWT token (Bearer prefix added automatically)"
+            "description": "Type: Bearer <your JWT token> (the token comes from /auth/login)"
         }
     }
 }`
@@ -822,11 +912,11 @@ const docTemplate = `{
 // SwaggerInfo holds exported Swagger Info so clients can modify it
 var SwaggerInfo = &swag.Spec{
 	Version:          "1.0",
-	Host:             "localhost:8080",
+	Host:             "", // empty: Try it out calls whichever host serves these docs
 	BasePath:         "/api",
 	Schemes:          []string{},
 	Title:            "Event Ticketing System API",
-	Description:      "A high-concurrency event ticketing system with seat booking, Stripe payments, real-time WebSocket updates, and async processing via Redis Streams.",
+	Description:      "A high-concurrency event ticketing system with seat booking, row-level locking, idempotent purchases (simulated payments unless Stripe is configured), real-time WebSocket seat maps, and optional async processing via Kafka.",
 	InfoInstanceName: "swagger",
 	SwaggerTemplate:  docTemplate,
 	LeftDelim:        "{{",

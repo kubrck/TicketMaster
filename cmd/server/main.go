@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	_ "event-ticketing-system/docs" // registers the Swagger spec served at /swagger/doc.json
 	"event-ticketing-system/internal/config"
 	"event-ticketing-system/internal/database"
 	"event-ticketing-system/internal/kafka"
