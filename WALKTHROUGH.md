@@ -491,6 +491,7 @@ Any event row with a NULL `description`, for example one inserted by SQL, made `
 The admin page for venues and events, and event deletion with the sold-ticket guard.
 
 ### 13.8 Smaller fixes
+- **Swagger was empty (commit `47f2233`):** `/swagger/doc.json` returned 500 because nothing imported the `docs` package, and the spec pointed "Try it out" at `localhost:8080`. Both fixed, and all 23 endpoints are documented, including `DELETE /events/{id}` and the `/ws` protocol.
 - **The repo couldn't build when cloned:** `.gitignore` rules had excluded `cmd/server/` and `frontend/index.html`.
 - **Read-only Redis URL:** the first Upstash URL was the read-only one, so writes silently failed.
 - **Smoke test clutter and leftover admins:** it now uses a temporary admin and deletes everything it created.
@@ -510,9 +511,8 @@ The admin page for venues and events, and event deletion with the sold-ticket gu
 | 5 | **Delete vs. concurrent purchase** | A purchase that commits at the exact moment of a delete isn't re-checked (marked `shortcut:` in the code). Fix: lock the event row during delete. |
 | 6 | **A purchase retried within 30 s of a *failure* gets 409** | A side effect of the idempotency lock being held after failures. |
 | 7 | **Cold-start 502** | The first request after 15 idle minutes fails while Render wakes up. A frontend retry on 502/503 for GET requests would hide it. |
-| 8 | **Swagger doesn't list `DELETE /events/:id`** | The docs are generated; regenerate with `swag init`. |
-| 9 | **Venues can't be deleted from the UI** | API or SQL only. |
-| 10 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |
+| 8 | **Venues can't be deleted from the UI** | API or SQL only. |
+| 9 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |
 
 ---
 
