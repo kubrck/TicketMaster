@@ -18,12 +18,13 @@ fails=0
 check() { if [ "$2" = "$3" ]; then echo "  PASS  $1"; else echo "  FAIL  $1 (expected $3, got $2)"; fails=$((fails+1)); fi; }
 req() { curl -s -o /tmp/smoke_body -w '%{http_code}' -H 'Content-Type: application/json' "$@"; }
 login() { req -X POST "$BASE/api/auth/login" -d "{\"email\":\"$1\",\"password\":\"$PASS\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
-signup() { req -X POST "$BASE/api/auth/register" -d "{\"email\":\"$1\",\"password\":\"$PASS\",\"full_name\":\"$2\"}" >/dev/null; }
+# Sign-up returns a token, so new users skip a separate login: the API allows 20 auth calls per IP per minute
+signup() { req -X POST "$BASE/api/auth/register" -d "{\"email\":\"$1\",\"password\":\"$PASS\",\"full_name\":\"$2\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
 
 echo "Target: $BASE"
 check "health" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health")" 200
 
-signup "$ADMIN_EMAIL" "Demo Admin"
+signup "$ADMIN_EMAIL" "Demo Admin" >/dev/null
 psql "$DATABASE_URL" -qtAc "UPDATE users SET role='admin' WHERE email='$ADMIN_EMAIL'" >/dev/null
 ADMIN=$(login "$ADMIN_EMAIL")   # re-login so the JWT carries the admin role
 check "admin login" "$([ "$ADMIN" != null ] && echo ok)" ok
@@ -38,13 +39,13 @@ check "event seats (public)" "$(req "$BASE/api/events/$EVENT/seats")" 200
 SEAT=$(jq -r '(.seats // .)[0].seat_number' /tmp/smoke_body)
 
 U1="$RUN-user1@example.com"; U2="$RUN-user2@example.com"
-signup "$U1" "User One"; T1=$(login "$U1"); signup "$U2" "User Two"; T2=$(login "$U2")
+T1=$(signup "$U1" "User One"); T2=$(signup "$U2" "User Two")
+check "weak password refused" "$(req -X POST "$BASE/api/auth/register" -d "{\"email\":\"$RUN-weak@example.com\",\"password\":\"1234567\",\"full_name\":\"Weak\"}")" 400
 
 # 10 users race for the same seat: exactly one must win
-for i in $(seq 1 10); do signup "$RUN-race$i@example.com" "Racer $i"; done
+for i in $(seq 1 10); do RACER[$i]=$(signup "$RUN-race$i@example.com" "Racer $i"); done
 for i in $(seq 1 10); do
-  T=$(login "$RUN-race$i@example.com")
-  curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer ${RACER[$i]}" -H 'Content-Type: application/json' \
     -X POST "$BASE/api/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT\"}" &
 done > /tmp/smoke_race; wait
 check "concurrent reserve: exactly 1 winner of 10" "$(grep -cE '^20[01]$' /tmp/smoke_race)" 1
@@ -66,6 +67,7 @@ check "booking is purchased" "$(jq -r '[.[] | select(.id=="'"$BOOKING"'")][0].st
 check "non-admin cannot create venue" "$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/venues" -d '{"name":"x","address":"x","capacity":1}')" 403
 code=$(req -H "Authorization: Bearer $T2" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
 check "another user's same key is not replayed" "$([ "$code" != 200 ] && ! grep -q "$BOOKING" /tmp/smoke_body && echo ok)" ok
+check "bulk reserve over the 10-ticket limit refused" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/bookings/bulk-reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[$(seq -s, -f '"R2-S%g"' 1 11)]}")" 400
 check "non-admin cannot delete event" "$(req -H "Authorization: Bearer $T1" -X DELETE "$BASE/api/events/$EVENT")" 403
 check "delete event with a sale is refused" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/events/$EVENT")" 409
 check "forced delete removes it" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/events/$EVENT?force=true")" 204

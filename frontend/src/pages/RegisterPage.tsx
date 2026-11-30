@@ -33,8 +33,8 @@ export function RegisterPage() {
       return;
     }
 
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters');
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters');
       return;
     }
 
@@ -96,7 +96,7 @@ export function RegisterPage() {
               placeholder="••••••••"
               required
               autoComplete="new-password"
-              helperText="At least 6 characters"
+              helperText="At least 8 characters"
             />
             
             <Input

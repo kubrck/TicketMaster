@@ -37,7 +37,7 @@ type ReserveSeatRequest struct {
 
 type BulkReserveRequest struct {
 	EventID     uuid.UUID `json:"event_id" binding:"required"`
-	SeatNumbers []string  `json:"seat_numbers" binding:"required,min=1,max=500"`
+	SeatNumbers []string  `json:"seat_numbers" binding:"required,min=1,max=10"` // = repository.MaxTicketsPerUser
 }
 
 type PurchaseBookingRequest struct {

@@ -191,12 +191,18 @@ func (rl *RateLimiter) allowLocalEvent(eventID string, maxEventRequests int, win
 }
 
 func (rl *RateLimiter) SimpleRateLimit() gin.HandlerFunc {
+	// Higher limit (1000/min) to support load testing while still providing protection
+	return rl.PerIP("simple", 1000, time.Minute)
+}
+
+// PerIP allows maxRequests per client IP per window, counted under its own name so
+// separate limits don't share a budget.
+func (rl *RateLimiter) PerIP(name string, maxRequests int, window time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		clientIP := c.ClientIP()
 
 		if rl.redis != nil {
-			// Higher limit (1000/min) to support load testing while still providing protection
-			allowed, err := rl.checkRedisSimpleLimit(c.Request.Context(), clientIP, 1000, time.Minute)
+			allowed, err := rl.checkRedisSimpleLimit(c.Request.Context(), name+":"+clientIP, maxRequests, window)
 			if err == nil {
 				if !allowed {
 					c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded"})
@@ -219,7 +225,7 @@ func (rl *RateLimiter) SimpleRateLimit() gin.HandlerFunc {
 }
 
 func (rl *RateLimiter) checkRedisSimpleLimit(ctx context.Context, key string, maxRequests int, window time.Duration) (bool, error) {
-	redisKey := fmt.Sprintf("ratelimit:simple:%s", key)
+	redisKey := "ratelimit:" + key // e.g. ratelimit:simple:<ip>, ratelimit:auth:<ip>
 
 	result, err := fixedWindowRateLimitScript.Run(
 		ctx,

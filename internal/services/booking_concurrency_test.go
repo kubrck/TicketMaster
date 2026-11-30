@@ -114,6 +114,69 @@ func TestReserveSeatConcurrentBuyers(t *testing.T) {
 	}
 }
 
+// TestReserveSeatTicketLimit fires one buyer's 12 reservations at the same instant: the
+// per-buyer limit must hold even when every request counts the buyer's seats at once.
+// Run: TEST_DATABASE_URL=postgres://... go test ./internal/services -run TicketLimit -v
+func TestReserveSeatTicketLimit(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	cfg := &config.Config{
+		Database: config.DatabaseConfig{URL: dsn},
+		Booking:  config.BookingConfig{ReservationTimeoutMinutes: 10},
+	}
+	if err := database.Connect(cfg); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	buyerIDs, eventID := seedRaceEvent(t, database.DB, 1)
+	seats := []string{"R1-S1", "R1-S2"}
+	for i := 1; i <= 10; i++ {
+		seat := fmt.Sprintf("R2-S%d", i)
+		if _, err := database.DB.Exec(`INSERT INTO seats (event_id, seat_number, row_number, section) VALUES ($1, $2, 'R2', 'GENERAL')`, eventID, seat); err != nil {
+			t.Fatalf("seed seat: %v", err)
+		}
+		seats = append(seats, seat)
+	}
+
+	svc := NewBookingService(
+		repository.NewBookingRepository(), repository.NewEventRepository(), repository.NewSeatRepository(),
+		cfg, nil, nil,
+	)
+	start := make(chan struct{})
+	results := make(chan error, len(seats))
+	var wg sync.WaitGroup
+	for _, seat := range seats {
+		wg.Add(1)
+		go func(seat string) {
+			defer wg.Done()
+			<-start
+			_, err := svc.ReserveSeat(context.Background(), buyerIDs[0], &models.ReserveSeatRequest{EventID: eventID, SeatNumber: seat})
+			results <- err
+		}(seat)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	wins, limited := 0, 0
+	for err := range results {
+		switch {
+		case err == nil:
+			wins++
+		case errors.Is(err, ErrTicketLimit):
+			limited++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if wins != repository.MaxTicketsPerUser || limited != len(seats)-repository.MaxTicketsPerUser {
+		t.Fatalf("want %d reserved and %d refused, got %d reserved and %d refused",
+			repository.MaxTicketsPerUser, len(seats)-repository.MaxTicketsPerUser, wins, limited)
+	}
+}
+
 // seedRaceEvent creates buyers and a 2-seat event; cleanup deletes all of it
 // (deleting the venue cascades to its events, seats and bookings).
 func seedRaceEvent(t *testing.T, db *sql.DB, buyers int) ([]uuid.UUID, uuid.UUID) {

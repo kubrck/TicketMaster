@@ -44,7 +44,7 @@
 | `admin@example.com` | **admin** (the only one) | In your private `summary.md` (kept out of this public repo) |
 | `johndoe@example.com` | user | In your private `summary.md` |
 
-> ⚠️ The admin password is weak, on a public site. On Nov 16 someone used it to create an offensive event and venue, which have since been deleted. Change it to a random password after the interview.
+> The old 6-digit password was guessed on Nov 16 and used to create an offensive event and venue (since deleted). Both accounts got a new, longer password on Nov 30, and login is now rate-limited (§13.9). Tokens issued before the change stay valid until they expire (at most 24 h).
 
 **Database contents** (cleaned up 2026-11-30): 2 users (`admin@example.com`, `johndoe@example.com`), 1 venue (Riverside Hall), 2 events (Midnight Jazz Session, Acoustic Sunday Brunch). All test users, Smoke Test Concerts, Smoke Arena venues and the old `demo-admin` account were removed.
 
@@ -101,9 +101,11 @@
 
 ```
 gin.Recovery     → a panic becomes a 500 instead of crashing the server
+Body cap         → request bodies over 1 MB are refused, so one upload can't exhaust memory
 RequestID        → each request gets an ID, printed in every log line (request_id=…)
 AccessLog        → method, path, status, latency
 SimpleRateLimit  → 1000 requests/min per client IP (Redis)
+                   login/register: 20/min per IP · WebSocket connects: 30/min per IP
 RequireAuth      → protected routes only: verify the JWT
 RequireAdmin     → admin routes only: role must be "admin"
 ```
@@ -117,6 +119,7 @@ RequireAdmin     → admin routes only: role must be "admin"
   router.TrustedPlatform = gin.PlatformCloudflare
   ```
 - **Verified live:** requests with a fake `X-Forwarded-For` are now counted against the real IP.
+- **Caveat:** browser API calls go through Vercel's proxy, so they arrive from Vercel's IP and all frontend users share one bucket. Direct callers (scripts, attackers) get their own. The WebSocket connects to Render directly, so its limit is per visitor (§14).
 
 **The rate limit** is a Lua script that runs atomically inside Redis:
 ```lua
@@ -156,6 +159,7 @@ token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 ```
 - **The role is inside the token,** so a newly promoted admin must log in again.
 - **Login takes about 0.5 s** on Render's 0.1 CPU, because bcrypt is deliberately slow to make password guessing expensive.
+- **Brute-force limit:** login and register share a budget of **20 attempts per IP per minute** (429 after that). Passwords must be **8 to 72 characters** (bcrypt ignores anything past 72 bytes).
 
 ### 5.3 Browsing
 | Call | Data source | Notes |
@@ -195,7 +199,7 @@ p.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, status)
 - **`/api/ws` is public,** because browsers can't send auth headers on WebSockets, and seat status is already public through `/events/:id/seats`.
 
 ### 5.5 Reserving a seat: `POST /api/bookings/reserve`
-**Step 1, admission control** ([`rate_limiter.go`](internal/middleware/rate_limiter.go)). Redis counters per **event** (5000 per 60 s) and per **user** (10 per 60 s). Over either limit, the request gets **429** *"This event is receiving high demand"*. This protects the database during a ticket drop. If Redis is down, in-memory counters are used instead.
+**Step 1, admission control** ([`rate_limiter.go`](internal/middleware/rate_limiter.go)). Redis counters per **event** (5000 per 60 s) and per **user** (10 per 60 s), shared with bulk-reserve. Over either limit, the request gets **429** *"This event is receiving high demand"*. This protects the database during a ticket drop. If Redis is down, in-memory counters are used instead.
 > The README says "sliding windows", but this endpoint uses **fixed-window counters** (Redis `INCR` with an expiry). A sliding-window script exists for an unused "virtual waiting room" middleware.
 
 **Step 2, one Postgres transaction** ([`booking_repository.go`](internal/repository/booking_repository.go)):
@@ -204,12 +208,17 @@ BEGIN;
 -- a) read the price. Plain read: the event row is NOT locked any more
 SELECT ticket_price FROM events WHERE id = $1;                 -- no row → 404
 
--- b) lock THIS seat; NOWAIT = "if someone else holds it, fail now, don't wait"
+-- b) ticket limit: lock the buyer's row, then count their seats for this event
+SELECT 1 FROM users WHERE id = $user FOR UPDATE;   -- this buyer's parallel requests go one at a time
+SELECT count(*) FROM bookings WHERE user_id = $user AND event_id = $1
+  AND status IN ('reserved', 'purchased');          -- 10 already → ErrTicketLimitReached → 409
+
+-- c) lock THIS seat; NOWAIT = "if someone else holds it, fail now, don't wait"
 SELECT ... FROM seats WHERE event_id = $1 AND seat_number = $2 FOR UPDATE NOWAIT;
 --    lock busy                 → ErrSeatAlreadyBooked → 409
 --    status != 'available'     → ErrSeatNotAvailable  → 409
 
--- c) hold it and create the booking
+-- d) hold it and create the booking
 UPDATE seats SET status = 'reserved', reserved_at = now(), reserved_until = now() + 10 min WHERE id = …;
 INSERT INTO bookings (…, status = 'reserved', total_amount = price, expires_at = now() + 10 min);
 COMMIT;      -- any error → ROLLBACK, so nothing is half-done
@@ -388,6 +397,7 @@ Delete a user  → their bookings
 |---|---|---|
 | `event:<id>` | Event cache | 1 h; cleared on any booking change |
 | `ratelimit:simple:<ip>` | 1000 requests/min per IP | 1 min |
+| `ratelimit:auth:<ip>`, `ratelimit:ws:<ip>` | 20 logins/sign-ups, 30 WebSocket connects per IP per min | 1 min |
 | admission counters (per event, per user) | Reservation admission control | 60 s |
 | `idempotency:<user>:<key>` | Saved purchase response | 24 h |
 | `idempotency:lock:<user>:<key>` | In-progress lock | 30 s |
@@ -447,8 +457,9 @@ Delete a user  → their bookings
 
 | Test | What it proves | Run it |
 |---|---|---|
-| `scripts/smoke_test.sh` | **20 end-to-end checks**: health, admin, venue and event creation, 10 users racing for 1 seat (1 wins), seat blocking, purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **delete refused with a sale (409), then forced (204)**. Deletes everything it created. | `./scripts/smoke_test.sh [base_url]` |
+| `scripts/smoke_test.sh` | **22 end-to-end checks**: health, admin, venue and event creation, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Deletes everything it created. Uses 15 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
 | `TestReserveSeatConcurrentBuyers` | **50 goroutines race for one seat** against real Postgres. Checks exactly 1 winner, 49 clean rejections, 1 active booking, the right seats held and free, **1 seat left** (computed count), and exactly 1 live update. Passes under `-race`. | below |
+| `TestReserveSeatTicketLimit` | **One buyer fires 12 reservations at once**: exactly 10 succeed and 2 get the ticket-limit error. It caught a real bug in the first version (below). | below |
 | `TestDeleteEventProtectsSoldTickets` | An event with a sold ticket is refused without `force`, the purchase survives, the forced delete removes everything, and a second delete gets "not found" | below |
 
 ```bash
@@ -498,6 +509,18 @@ The admin page for venues and events, and event deletion with the sold-ticket gu
 - **Weak demo admin:** `demo-admin@example.com` (`demo1234`, public in the repo) was demoted, then deleted in the Nov 30 cleanup.
 - **Database cleanup (Nov 30):** 89 test users, 8 test events (with their seats and bookings) and 7 test venues removed. The events went through the admin `DELETE` endpoint, so their Redis cache was cleared too.
 
+### 13.9 Security hardening (Nov 30)
+- **Passwords:** both accounts moved off `123456`; new sign-ups need 8 to 72 characters.
+- **Brute force:** login and register had **no rate limit at all**. Now 20 per IP per minute, which also stops floods of slow bcrypt hashes from pinning the 0.1 CPU.
+- **Seat hoarding:** bulk-reserve took **500 seats per call** with no admission control, so one free account could hold a whole show and re-hold it every 10 minutes. Now one account can hold or buy **at most 10 seats per event** (enforced inside the reservation transaction, on every path), bulk-reserve takes at most 10 seats, and it goes through the same admission control as single reserves.
+  - **The bug the test caught:** the first version locked the buyer and counted in *one* SQL statement. Postgres takes a statement's snapshot *before* it waits for the lock, so all 12 parallel requests counted 0 and all succeeded. Splitting it into lock, then count (a new statement with a fresh snapshot), fixed it: 10 succeed and 2 are refused, every run.
+- **Memory abuse:** request bodies are capped at 1 MB; WebSocket frames over 1 KB close the connection; a connection can subscribe to at most 50 events; WebSocket connects are limited to 30 per IP per minute.
+- **Database growth:** an event can have at most 10,000 seats (one row each, on a 1 GB free database).
+- **Leaked internals:** venue and bulk-reserve errors used to echo raw database errors to the client; they now return a generic message and log the details.
+- **Browser hardening (Vercel):** a Content-Security-Policy (scripts only from the site itself plus the one inline theme script, pinned by hash; connections only to the API and its WebSocket), `frame-ancestors 'none'` and `X-Frame-Options: DENY` against clickjacking, and `nosniff`. HSTS was already on.
+- **Dependency:** `go-redis` 9.3.0 → 9.7.3 for CVE-2025-29923 (replies could be matched to the wrong command).
+- **Checked and already fine:** tokens are rejected if forged with the default secret or with `alg: none` (tested live); the JWT secret is 64 characters; SQL is parameterised everywhere; bookings check ownership; registration can't create admins; no secrets are in the git history.
+
 ---
 
 ## 14. Still open: honest gaps
@@ -507,12 +530,15 @@ The admin page for venues and events, and event deletion with the sold-ticket gu
 | 1 | **"50K+ concurrent requests" was never measured** | Only the README says it; the load tests go up to 100 users and no results are saved. Remove it from your resume, or run k6 with Kafka locally and use the real number. |
 | 2 | **Kafka isn't running in the demo** | The code path exists, but no free managed Kafka is available. |
 | 3 | **No read replica is configured** | Read/write routing exists (`GetReadDB`, read-your-writes markers); `DB_READ_URL` is unset. |
-| 4 | **Weak admin password** | On a public site. Rotate it after the interview. |
-| 5 | **Delete vs. concurrent purchase** | A purchase that commits at the exact moment of a delete isn't re-checked (marked `shortcut:` in the code). Fix: lock the event row during delete. |
-| 6 | **A purchase retried within 30 s of a *failure* gets 409** | A side effect of the idempotency lock being held after failures. |
-| 7 | **Cold-start 502** | The first request after 15 idle minutes fails while Render wakes up. A frontend retry on 502/503 for GET requests would hide it. |
-| 8 | **Venues can't be deleted from the UI** | API or SQL only. |
-| 9 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |
+| 4 | **Frontend users share one rate-limit bucket** | Browser calls go through Vercel's proxy and arrive from Vercel's IP. Fix: call the API directly (with CORS), or have a Vercel middleware forward a signed client IP. |
+| 5 | **Tokens can't be revoked** | JWTs live 24 h in `localStorage`; a logout or password change doesn't end old sessions. Rotating `JWT_SECRET` on Render logs everyone out. |
+| 6 | **The ticket limit is per account** | Sign-up needs no email verification, so a determined scalper can make more accounts (slowed by the 20/min sign-up limit). Real fixes: email or phone verification, CAPTCHA, a queue. |
+| 7 | **Free tier can be flooded** | Any 0.1-CPU server can be overwhelmed by enough traffic; the limits raise the cost, they don't make it immune. |
+| 8 | **Delete vs. concurrent purchase** | A purchase that commits at the exact moment of a delete isn't re-checked (marked `shortcut:` in the code). Fix: lock the event row during delete. |
+| 9 | **A purchase retried within 30 s of a *failure* gets 409** | A side effect of the idempotency lock being held after failures. |
+| 10 | **Cold-start 502** | The first request after 15 idle minutes fails while Render wakes up. A frontend retry on 502/503 for GET requests would hide it. |
+| 11 | **Venues can't be deleted from the UI** | API or SQL only. |
+| 12 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |
 
 ---
 
@@ -535,6 +561,12 @@ Each instance runs a WebSocket hub. A booking change is broadcast to local subsc
 
 **"Why is the WebSocket public?"**
 Browsers can't set auth headers on WebSocket connections, and it only streams seat status, which is already public through the REST API. Nothing sensitive goes over it.
+
+**"What stops one person from grabbing every seat?"**
+A limit of 10 tickets per account per event, enforced inside the reservation transaction: lock the buyer's row, count their active seats, then reserve. The lock and the count must be separate statements, because Postgres takes a statement's snapshot before it waits for the lock; my concurrency test caught exactly that. Admission control also caps each user at 10 reserve calls per minute. Next steps would be verified accounts and a queue.
+
+**"How do you stop password guessing?"**
+bcrypt makes each guess slow, login returns the same error for a wrong email or a wrong password, and login/register are limited to 20 per IP per minute in Redis. Behind Vercel's proxy that limit is shared by all frontend users, which I'd fix by calling the API directly.
 
 **"How is admin access enforced?"**
 The role is inside the signed JWT. The UI hides admin pages, but the server's `RequireAdmin` middleware is what enforces it; calling admin endpoints directly as a user returns 403.

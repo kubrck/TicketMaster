@@ -3,6 +3,7 @@ package repository
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"event-ticketing-system/internal/database"
@@ -17,7 +18,12 @@ var (
 	ErrBookingNotReserved  = errors.New("booking is not reserved")
 	ErrBookingNotPurchased = errors.New("booking is not purchased")
 	ErrBookingExpired      = errors.New("booking has expired")
+	ErrTicketLimitReached  = fmt.Errorf("ticket limit reached: at most %d tickets per event", MaxTicketsPerUser)
 )
+
+// MaxTicketsPerUser caps the seats one account can hold or buy for an event, so one account
+// (or bot) can't reserve a whole show and keep re-holding it every time the holds expire.
+const MaxTicketsPerUser = 10
 
 type BookingRepository struct{}
 
@@ -89,6 +95,25 @@ func (r *BookingRepository) CreateReservation(userID, eventID uuid.UUID, seatNum
 			return nil, ErrEventNotFound
 		}
 		return nil, err
+	}
+
+	// Locking the buyer's row makes one buyer's parallel requests count one at a time, so they
+	// can't all see "9 held" and overshoot the limit. Different buyers never wait on each other.
+	// The count must be its own statement: a statement's snapshot is taken when it starts, so a
+	// count in the locking statement would miss the booking committed while it waited.
+	if _, err := tx.Exec(`SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
+		return nil, err
+	}
+	var held int
+	err = tx.QueryRow(`
+		SELECT count(*) FROM bookings
+		WHERE user_id = $1 AND event_id = $2 AND status IN ('reserved', 'purchased')
+	`, userID, eventID).Scan(&held)
+	if err != nil {
+		return nil, err
+	}
+	if held >= MaxTicketsPerUser {
+		return nil, ErrTicketLimitReached
 	}
 
 	seat, err := reserveSeatTx(tx, eventID, seatNumber, expiresAt)

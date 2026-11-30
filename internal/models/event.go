@@ -26,5 +26,5 @@ type CreateEventRequest struct {
 	Description string    `json:"description"`
 	EventDate   time.Time `json:"event_date" binding:"required"`
 	TicketPrice float64   `json:"ticket_price" binding:"required,min=0"`
-	TotalSeats  int       `json:"total_seats" binding:"required,min=1"`
+	TotalSeats  int       `json:"total_seats" binding:"required,min=1,max=10000"` // one row per seat; caps database growth
 }

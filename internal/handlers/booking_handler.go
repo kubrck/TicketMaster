@@ -90,7 +90,8 @@ func (h *BookingHandler) handleReservationError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, services.ErrSeatBeingBooked),
 		errors.Is(err, services.ErrSeatNotAvailable),
-		errors.Is(err, services.ErrNoAvailableSeats):
+		errors.Is(err, services.ErrNoAvailableSeats),
+		errors.Is(err, services.ErrTicketLimit):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, repository.ErrEventNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
@@ -183,7 +184,7 @@ func (h *BookingHandler) handlePurchaseError(c *gin.Context, err error) {
 // @Accept       json
 // @Produce      json
 // @Security     BearerAuth
-// @Param        request body models.BulkReserveRequest true "Bulk reservation details (max 500 seats)"
+// @Param        request body models.BulkReserveRequest true "Bulk reservation details (max 10 seats)"
 // @Success      201 {object} map[string]interface{} "Bulk reservation completed"
 // @Failure      400 {object} map[string]string "Invalid request or too many seats"
 // @Failure      401 {object} map[string]string "Unauthorized"
@@ -223,8 +224,12 @@ func (h *BookingHandler) handleBulkReserveError(c *gin.Context, err error) {
 		errors.Is(err, repository.ErrEventNotFound),
 		errors.Is(err, services.ErrNoAvailableSeats):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-	default:
+	case errors.Is(err, services.ErrSeatBeingBooked),
+		errors.Is(err, services.ErrSeatNotAvailable),
+		errors.Is(err, services.ErrTicketLimit):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	default: // don't echo database errors to the client
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "bulk reservation failed"})
 	}
 }
 

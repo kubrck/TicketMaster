@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"log"
 	"net/http"
 
 	"event-ticketing-system/internal/models"
@@ -44,7 +45,8 @@ func (h *VenueHandler) CreateVenue(c *gin.Context) {
 
 	venue, err := h.venueService.CreateVenue(&req)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		log.Printf("create venue: %v", err) // keep database details out of the response
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create venue"})
 		return
 	}
 
@@ -88,7 +90,8 @@ func (h *VenueHandler) GetVenue(c *gin.Context) {
 func (h *VenueHandler) ListVenues(c *gin.Context) {
 	venues, err := h.venueService.ListVenues()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		log.Printf("list venues: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list venues"})
 		return
 	}
 

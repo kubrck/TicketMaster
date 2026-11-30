@@ -6,7 +6,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#f3efe6" />
     <script>
-      // Pick the theme before first paint: saved choice, else the system setting
+      // Pick the theme before first paint: saved choice, else the system setting.
+      // vercel.json's Content-Security-Policy allows this script by its sha256 hash: update the hash if you edit it.
       (function () {
         var mq = window.matchMedia('(prefers-color-scheme: dark)');
         function saved() { try { return localStorage.getItem('theme'); } catch (e) { return null; } }

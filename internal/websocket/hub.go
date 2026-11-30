@@ -23,6 +23,11 @@ const (
 	registerQueueSize    = 64
 	unregisterQueueSize  = 64
 	clientSendBufferSize = 256
+
+	// Clients only send small subscribe messages; these caps stop one connection from
+	// eating memory with huge frames or millions of subscriptions.
+	maxClientMessageBytes     = 1024
+	maxSubscriptionsPerClient = 50
 )
 
 // Client represents a WebSocket client.
@@ -301,6 +306,7 @@ func (c *Client) readPump() {
 		c.Conn.Close()
 	}()
 
+	c.Conn.SetReadLimit(maxClientMessageBytes) // larger frames close the connection
 	for {
 		_, message, err := c.Conn.ReadMessage()
 		if err != nil {
@@ -327,7 +333,9 @@ func (c *Client) readPump() {
 func (c *Client) subscribe(eventID uuid.UUID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.EventIDs[eventID] = true
+	if len(c.EventIDs) < maxSubscriptionsPerClient {
+		c.EventIDs[eventID] = true
+	}
 }
 
 func (c *Client) subscribedTo(eventID uuid.UUID) bool {

@@ -49,6 +49,7 @@ const docTemplate = `{
                             }
                         }
                     },
+                    "429": {"description": "Too many attempts from this IP (20 per minute)", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
                     "409": {
                         "description": "User already exists",
                         "schema": {
@@ -86,6 +87,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/models.AuthResponse"
                         }
                     },
+                    "429": {"description": "Too many attempts from this IP (20 per minute)", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
                     "401": {
                         "description": "Invalid credentials",
                         "schema": {
@@ -258,7 +260,7 @@ const docTemplate = `{
         "/bookings/reserve": {
             "post": {
                 "security": [{"BearerAuth": []}],
-                "description": "Reserves a seat for the authenticated user",
+                "description": "Reserves a seat for the authenticated user. One account can hold or buy at most 10 seats per event.",
                 "consumes": ["application/json"],
                 "produces": ["application/json"],
                 "tags": ["bookings"],
@@ -288,8 +290,9 @@ const docTemplate = `{
                             "additionalProperties": true
                         }
                     },
+                    "429": {"description": "Event admission limit reached (10 reserve calls per user per minute)", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
                     "409": {
-                        "description": "Seat not available",
+                        "description": "Seat not available, or the 10-ticket limit per event is reached",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -472,7 +475,7 @@ const docTemplate = `{
         "/bookings/bulk-reserve": {
             "post": {
                 "security": [{"BearerAuth": []}],
-                "description": "Reserves up to 500 seats of one event in a single request.",
+                "description": "Reserves up to 10 seats of one event in a single request (all or nothing). Counts toward the 10-ticket limit per event.",
                 "consumes": ["application/json"],
                 "produces": ["application/json"],
                 "tags": ["bookings"],
@@ -480,11 +483,12 @@ const docTemplate = `{
                 "parameters": [{"description": "Event and seat numbers", "name": "request", "in": "body", "required": true,
                     "schema": {"type": "object", "required": ["event_id", "seat_numbers"],
                         "properties": {"event_id": {"type": "string", "format": "uuid"},
-                                       "seat_numbers": {"type": "array", "items": {"type": "string"}, "example": ["R1-S1", "R1-S2"]}}}}],
+                                       "seat_numbers": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "example": ["R1-S1", "R1-S2"]}}}}],
                 "responses": {
                     "201": {"description": "Reserved", "schema": {"type": "array", "items": {"$ref": "#/definitions/models.Booking"}}},
                     "400": {"description": "Invalid request", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
-                    "409": {"description": "A seat is not available", "schema": {"type": "object", "additionalProperties": {"type": "string"}}}
+                    "409": {"description": "A seat is not available, or the 10-ticket limit is reached", "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "429": {"description": "Event admission limit reached", "schema": {"type": "object", "additionalProperties": {"type": "string"}}}
                 }
             }
         },
@@ -610,7 +614,8 @@ const docTemplate = `{
                 },
                 "password": {
                     "type": "string",
-                    "minLength": 6,
+                    "minLength": 8,
+                    "maxLength": 72,
                     "example": "password123"
                 },
                 "full_name": {
@@ -722,7 +727,9 @@ const docTemplate = `{
                     "type": "number"
                 },
                 "total_seats": {
-                    "type": "integer"
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10000
                 }
             }
         },

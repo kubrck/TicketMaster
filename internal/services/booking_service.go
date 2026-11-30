@@ -20,7 +20,7 @@ import (
 
 // Configuration constants.
 const (
-	maxBulkSeats                = 500
+	maxBulkSeats                = repository.MaxTicketsPerUser
 	bulkChunkSize               = 50
 	purchaseProcessingExtension = 2 * time.Minute
 )
@@ -36,7 +36,8 @@ var (
 	ErrBookingExpired     = errors.New("booking has expired")
 	ErrOnlyReservedCancel = errors.New("only reserved bookings can be cancelled")
 	ErrNoSeatsRequested   = errors.New("no seats requested")
-	ErrTooManySeats       = errors.New("maximum 500 seats per bulk request")
+	ErrTooManySeats       = fmt.Errorf("maximum %d seats per bulk request", maxBulkSeats)
+	ErrTicketLimit        = repository.ErrTicketLimitReached
 )
 
 // CacheInvalidator is a callback function type for invalidating event cache.
@@ -108,6 +109,9 @@ func (s *BookingService) ReserveSeat(ctx context.Context, userID uuid.UUID, req 
 		}
 		if errors.Is(err, repository.ErrEventNotFound) {
 			return nil, repository.ErrEventNotFound
+		}
+		if errors.Is(err, repository.ErrTicketLimitReached) {
+			return nil, ErrTicketLimit
 		}
 		return nil, fmt.Errorf("create reservation: %w", err)
 	}
