@@ -23,6 +23,8 @@ signup() { req -X POST "$BASE/api/auth/register" -d "{\"email\":\"$1\",\"passwor
 
 echo "Target: $BASE"
 check "health" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health")" 200
+# The browser calls the API cross-origin, so a login preflight must pass CORS.
+check "CORS preflight" "$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS -H 'Origin: https://ticket-master-ruby.vercel.app' -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: authorization, content-type, idempotency-key' "$BASE/api/auth/login")" 204
 
 signup "$ADMIN_EMAIL" "Demo Admin" >/dev/null
 psql "$DATABASE_URL" -qtAc "UPDATE users SET role='admin' WHERE email='$ADMIN_EMAIL'" >/dev/null

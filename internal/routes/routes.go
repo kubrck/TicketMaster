@@ -32,6 +32,20 @@ func SetupRoutes(
 	router.TrustedPlatform = gin.PlatformCloudflare
 	router.Use(gin.Recovery())
 	router.Use(func(c *gin.Context) {
+		// The frontend calls this API from another origin. Any origin is safe: auth is a bearer
+		// token the page attaches itself, never a cookie the browser would send on its own.
+		h := c.Writer.Header()
+		h.Set("Access-Control-Allow-Origin", "*")
+		if c.Request.Method == http.MethodOptions {
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
+			h.Set("Access-Control-Max-Age", "600")
+			c.AbortWithStatus(http.StatusNoContent)
+			return
+		}
+		c.Next()
+	})
+	router.Use(func(c *gin.Context) {
 		// Cap request bodies at 1 MB so one huge upload can't exhaust the server's memory.
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 		c.Next()

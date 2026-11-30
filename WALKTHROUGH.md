@@ -48,7 +48,7 @@
 
 **Database contents** (cleaned up 2026-11-30): 2 users (`admin@example.com`, `johndoe@example.com`), 1 venue (Riverside Hall), 2 events (Midnight Jazz Session, Acoustic Sunday Brunch). All test users, Smoke Test Concerts, Smoke Arena venues and the old `demo-admin` account were removed.
 
-**Before the demo:** open `/health` about a minute early. Render's free server sleeps after 15 minutes idle, and while it wakes up, Vercel returns a quick **502**.
+**Before the demo:** open `/health` about a minute early. Render's free server sleeps after 15 minutes idle, and API calls fail (time out) while it wakes up.
 
 ---
 
@@ -56,11 +56,10 @@
 
 ```
                  ┌──────────────── Vercel ────────────────┐
- Browser ──────► │ React app (static files)               │
-   │             │ /api/*  ── forwarded (vercel.json) ──┐ │
-   │             └──────────────────────────────────────┼─┘
-   │                                                    ▼
-   │  WebSocket (direct; Vercel can't forward these)   ┌──── Render, Docker, Singapore ────┐
+ Browser ──────► │ React app (static files only)          │
+   │             └────────────────────────────────────────┘
+   │
+   │  /api/* (HTTPS, CORS) and WebSocket, both direct   ┌──── Render, Docker, Singapore ────┐
    └──────────────────────────────────────────────────► │ Go server (Gin)                    │
                                                         │ middleware → handlers → services   │
                                                         │ → repositories  + background jobs  │
@@ -74,7 +73,7 @@
 ```
 
 - **Code layers:** `internal/handlers` (HTTP) → `internal/services` (business rules) → `internal/repository` (SQL) → `internal/database`.
-- **The browser only talks to Vercel**, which forwards `/api/*` to Render, so there are no CORS issues. The one exception is the WebSocket, which connects to Render directly at `wss://ticketmaster-l6oa.onrender.com/api/ws`.
+- **Vercel only serves the page.** The browser calls the API on Render directly (`https://ticketmaster-l6oa.onrender.com/api`, allowed by CORS) and opens the WebSocket there too. Auth is a bearer token, not a cookie, so allowing any origin is safe. (It used to go through a Vercel `/api` rewrite; see §13.10 for why that stopped.)
 - **Everything runs in Singapore** (Render, Neon `ap-southeast-1`, Upstash `ap-southeast-1`), because each booking makes several database and Redis calls and the distance between them matters.
 
 ---
@@ -119,7 +118,7 @@ RequireAdmin     → admin routes only: role must be "admin"
   router.TrustedPlatform = gin.PlatformCloudflare
   ```
 - **Verified live:** requests with a fake `X-Forwarded-For` are now counted against the real IP.
-- **Caveat:** browser API calls go through Vercel's proxy, so they arrive from Vercel's IP and all frontend users share one bucket. Direct callers (scripts, attackers) get their own. The WebSocket connects to Render directly, so its limit is per visitor (§14).
+- **Per visitor:** the browser calls Render directly, so each visitor is counted under their own IP.
 
 **The rate limit** is a Lua script that runs atomically inside Redis:
 ```lua
@@ -457,7 +456,7 @@ Delete a user  → their bookings
 
 | Test | What it proves | Run it |
 |---|---|---|
-| `scripts/smoke_test.sh` | **22 end-to-end checks**: health, admin, venue and event creation, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Deletes everything it created. Uses 15 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
+| `scripts/smoke_test.sh` | **23 end-to-end checks**: health, **CORS preflight**, admin, venue and event creation, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Deletes everything it created. Uses 15 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
 | `TestReserveSeatConcurrentBuyers` | **50 goroutines race for one seat** against real Postgres. Checks exactly 1 winner, 49 clean rejections, 1 active booking, the right seats held and free, **1 seat left** (computed count), and exactly 1 live update. Passes under `-race`. | below |
 | `TestReserveSeatTicketLimit` | **One buyer fires 12 reservations at once**: exactly 10 succeed and 2 get the ticket-limit error. It caught a real bug in the first version (below). | below |
 | `TestDeleteEventProtectsSoldTickets` | An event with a sold ticket is refused without `force`, the purchase survives, the forced delete removes everything, and a second delete gets "not found" | below |
@@ -521,6 +520,12 @@ The admin page for venues and events, and event deletion with the sold-ticket gu
 - **Dependency:** `go-redis` 9.3.0 → 9.7.3 for CVE-2025-29923 (replies could be matched to the wrong command).
 - **Checked and already fine:** tokens are rejected if forged with the default secret or with `alg: none` (tested live); the JWT secret is 64 characters; SQL is parameterised everywhere; bookings check ownership; registration can't create admins; no secrets are in the git history.
 
+### 13.10 Site down: Cloudflare challenged the Vercel proxy (Nov 30)
+- **Symptom:** login, and every other API call from the site, returned **429**. Calls straight to Render worked.
+- **Cause:** the 429 wasn't ours (the body was HTML, not our JSON). Its header said `cf-mitigated: challenge`: Render's Cloudflare had started showing a bot challenge to requests coming from Vercel's servers, and a server-side rewrite can't solve one.
+- **Fix:** the browser now calls the API on Render directly. The backend sends CORS headers (any origin is fine because auth is a bearer token, not a cookie), and the CSP allows the Render host. Side benefit: each visitor now gets their own rate-limit bucket instead of sharing Vercel's IP.
+- **Lesson:** a proxy you don't control is a dependency; check whose error page you're looking at before debugging your own code.
+
 ---
 
 ## 14. Still open: honest gaps
@@ -530,15 +535,14 @@ The admin page for venues and events, and event deletion with the sold-ticket gu
 | 1 | **"50K+ concurrent requests" was never measured** | Only the README says it; the load tests go up to 100 users and no results are saved. Remove it from your resume, or run k6 with Kafka locally and use the real number. |
 | 2 | **Kafka isn't running in the demo** | The code path exists, but no free managed Kafka is available. |
 | 3 | **No read replica is configured** | Read/write routing exists (`GetReadDB`, read-your-writes markers); `DB_READ_URL` is unset. |
-| 4 | **Frontend users share one rate-limit bucket** | Browser calls go through Vercel's proxy and arrive from Vercel's IP. Fix: call the API directly (with CORS), or have a Vercel middleware forward a signed client IP. |
-| 5 | **Tokens can't be revoked** | JWTs live 24 h in `localStorage`; a logout or password change doesn't end old sessions. Rotating `JWT_SECRET` on Render logs everyone out. |
-| 6 | **The ticket limit is per account** | Sign-up needs no email verification, so a determined scalper can make more accounts (slowed by the 20/min sign-up limit). Real fixes: email or phone verification, CAPTCHA, a queue. |
-| 7 | **Free tier can be flooded** | Any 0.1-CPU server can be overwhelmed by enough traffic; the limits raise the cost, they don't make it immune. |
-| 8 | **Delete vs. concurrent purchase** | A purchase that commits at the exact moment of a delete isn't re-checked (marked `shortcut:` in the code). Fix: lock the event row during delete. |
-| 9 | **A purchase retried within 30 s of a *failure* gets 409** | A side effect of the idempotency lock being held after failures. |
-| 10 | **Cold-start 502** | The first request after 15 idle minutes fails while Render wakes up. A frontend retry on 502/503 for GET requests would hide it. |
-| 11 | **Venues can't be deleted from the UI** | API or SQL only. |
-| 12 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |
+| 4 | **Tokens can't be revoked** | JWTs live 24 h in `localStorage`; a logout or password change doesn't end old sessions. Rotating `JWT_SECRET` on Render logs everyone out. |
+| 5 | **The ticket limit is per account** | Sign-up needs no email verification, so a determined scalper can make more accounts (slowed by the 20/min sign-up limit). Real fixes: email or phone verification, CAPTCHA, a queue. |
+| 6 | **Free tier can be flooded** | Any 0.1-CPU server can be overwhelmed by enough traffic; the limits raise the cost, they don't make it immune. |
+| 7 | **Delete vs. concurrent purchase** | A purchase that commits at the exact moment of a delete isn't re-checked (marked `shortcut:` in the code). Fix: lock the event row during delete. |
+| 8 | **A purchase retried within 30 s of a *failure* gets 409** | A side effect of the idempotency lock being held after failures. |
+| 9 | **Cold start** | The first requests after 15 idle minutes time out (10 s) while Render wakes up. A frontend retry for GET requests would hide it. |
+| 10 | **Venues can't be deleted from the UI** | API or SQL only. |
+| 11 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |
 
 ---
 
@@ -566,7 +570,7 @@ Browsers can't set auth headers on WebSocket connections, and it only streams se
 A limit of 10 tickets per account per event, enforced inside the reservation transaction: lock the buyer's row, count their active seats, then reserve. The lock and the count must be separate statements, because Postgres takes a statement's snapshot before it waits for the lock; my concurrency test caught exactly that. Admission control also caps each user at 10 reserve calls per minute. Next steps would be verified accounts and a queue.
 
 **"How do you stop password guessing?"**
-bcrypt makes each guess slow, login returns the same error for a wrong email or a wrong password, and login/register are limited to 20 per IP per minute in Redis. Behind Vercel's proxy that limit is shared by all frontend users, which I'd fix by calling the API directly.
+bcrypt makes each guess slow, login returns the same error for a wrong email or a wrong password, and login/register are limited to 20 per IP per minute in Redis. The browser calls the API directly, so that limit is per visitor.
 
 **"How is admin access enforced?"**
 The role is inside the signed JWT. The UI hides admin pages, but the server's `RequireAdmin` middleware is what enforces it; calling admin endpoints directly as a user returns 403.

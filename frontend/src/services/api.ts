@@ -9,10 +9,14 @@ import axios from 'axios';
 import type { AxiosError, InternalAxiosRequestConfig } from 'axios';
 import type { ApiError } from '@/types';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
+// Production calls the Render API directly. Render's Cloudflare challenges requests that
+// Vercel's /api rewrite forwards (429), and direct calls give each visitor their own
+// rate-limit bucket instead of sharing Vercel's IP. In dev, Vite proxies /api.
+const API_BASE_URL = import.meta.env.VITE_API_URL
+  || (import.meta.env.PROD ? 'https://ticketmaster-l6oa.onrender.com/api' : '/api');
 
-// Vercel rewrites can't proxy WebSockets, so production connects to the Render API directly
-// (same host as the /api rewrite in vercel.json). In dev, Vite proxies /api/ws.
+// Vercel rewrites can't proxy WebSockets either, so production connects to Render directly.
+// In dev, Vite proxies /api/ws.
 export const WS_URL = import.meta.env.VITE_WS_URL
   || (import.meta.env.PROD
     ? 'wss://ticketmaster-l6oa.onrender.com/api/ws'
