@@ -100,62 +100,72 @@ func SetupRoutes(
 	rateLimiter := middleware.NewRateLimiter(redisClient, cfg)
 	idempotencyMiddleware := middleware.NewIdempotencyMiddleware(redisClient, cfg)
 
-	api := router.Group("/api")
+	// /api/v1 is the current version. The unversioned /api serves the same routes as a
+	// deprecated alias, so older clients keep working; both share the same rate-limit budgets.
+	deprecatedAlias := func(c *gin.Context) {
+		c.Header("Deprecation", "true")
+		c.Header("Link", `</api/v1>; rel="successor-version"`)
+		c.Next()
+	}
+	for _, prefix := range []string{"/api/v1", "/api"} {
+		api := router.Group(prefix)
+		if prefix == "/api" {
+			api.Use(deprecatedAlias)
+		}
 
-	auth := api.Group("/auth")
-	// 20 login/sign-up attempts per IP per minute makes password guessing useless, and each
-	// attempt costs a bcrypt hash, which a 0.1-CPU server can't afford in bulk.
-	// shortcut: calls through the Vercel proxy arrive from Vercel's IP, so frontend users share
-	// this budget; key on the real client IP once the frontend calls the API directly.
-	auth.Use(rateLimiter.PerIP("auth", 20, time.Minute))
-	auth.POST("/register", authHandler.Register)
-	auth.POST("/login", authHandler.Login)
+		auth := api.Group("/auth")
+		// 20 login/sign-up attempts per IP per minute makes password guessing useless, and each
+		// attempt costs a bcrypt hash, which a 0.1-CPU server can't afford in bulk.
+		auth.Use(rateLimiter.PerIP("auth", 20, time.Minute))
+		auth.POST("/register", authHandler.Register)
+		auth.POST("/login", authHandler.Login)
 
-	api.GET("/events", rateLimiter.SimpleRateLimit(), eventHandler.ListEvents)
-	api.GET("/events/:id", rateLimiter.SimpleRateLimit(), eventHandler.GetEvent)
-	api.GET("/events/:id/seats", rateLimiter.SimpleRateLimit(), eventHandler.GetEventSeats)
+		api.GET("/events", rateLimiter.SimpleRateLimit(), eventHandler.ListEvents)
+		api.GET("/events/:id", rateLimiter.SimpleRateLimit(), eventHandler.GetEvent)
+		api.GET("/events/:id/seats", rateLimiter.SimpleRateLimit(), eventHandler.GetEventSeats)
 
-	protected := api.Group("")
-	protected.Use(authMiddleware.RequireAuth())
-	protected.Use(rateLimiter.SimpleRateLimit())
+		protected := api.Group("")
+		protected.Use(authMiddleware.RequireAuth())
+		protected.Use(rateLimiter.SimpleRateLimit())
 
-	protected.GET("/auth/me", authHandler.GetMe)
+		protected.GET("/auth/me", authHandler.GetMe)
 
-	admin := protected.Group("/admin")
-	admin.Use(authMiddleware.RequireAdmin())
-	admin.GET("/users", authHandler.ListUsers)
-	admin.POST("/users/:id/promote", authHandler.PromoteToAdmin)
-	admin.POST("/users/:id/demote", authHandler.DemoteToUser)
-	admin.GET("/queue-metrics", bookingHandler.GetQueueMetrics)
+		admin := protected.Group("/admin")
+		admin.Use(authMiddleware.RequireAdmin())
+		admin.GET("/users", authHandler.ListUsers)
+		admin.POST("/users/:id/promote", authHandler.PromoteToAdmin)
+		admin.POST("/users/:id/demote", authHandler.DemoteToUser)
+		admin.GET("/queue-metrics", bookingHandler.GetQueueMetrics)
 
-	venues := protected.Group("/venues")
-	venues.Use(authMiddleware.RequireAdmin())
-	venues.POST("", venueHandler.CreateVenue)
-	venues.GET("", venueHandler.ListVenues)
-	venues.GET("/:id", venueHandler.GetVenue)
+		venues := protected.Group("/venues")
+		venues.Use(authMiddleware.RequireAdmin())
+		venues.POST("", venueHandler.CreateVenue)
+		venues.GET("", venueHandler.ListVenues)
+		venues.GET("/:id", venueHandler.GetVenue)
 
-	events := protected.Group("/events")
-	events.POST("", authMiddleware.RequireAdmin(), eventHandler.CreateEvent)
-	events.DELETE("/:id", authMiddleware.RequireAdmin(), eventHandler.DeleteEvent)
+		events := protected.Group("/events")
+		events.POST("", authMiddleware.RequireAdmin(), eventHandler.CreateEvent)
+		events.DELETE("/:id", authMiddleware.RequireAdmin(), eventHandler.DeleteEvent)
 
-	bookings := protected.Group("/bookings")
-	admission := rateLimiter.EventAdmissionControl(
-		cfg.Booking.AdmissionEventLimit,
-		cfg.Booking.AdmissionClientLimit,
-		cfg.Booking.AdmissionWindow(),
-	)
-	bookings.POST("/reserve", admission, bookingHandler.ReserveSeat)
-	bookings.POST("/bulk-reserve", admission, bookingHandler.BulkReserve)
-	bookings.POST("/purchase", idempotencyMiddleware.IdempotencyKey(), bookingHandler.PurchaseBooking)
-	bookings.GET("/my-bookings", bookingHandler.GetMyBookings)
-	bookings.GET("/job/:job_id", bookingHandler.GetJobStatus)
-	bookings.GET("/:id", bookingHandler.GetBooking)
-	bookings.DELETE("/:id", bookingHandler.CancelBooking)
+		bookings := protected.Group("/bookings")
+		admission := rateLimiter.EventAdmissionControl(
+			cfg.Booking.AdmissionEventLimit,
+			cfg.Booking.AdmissionClientLimit,
+			cfg.Booking.AdmissionWindow(),
+		)
+		bookings.POST("/reserve", admission, bookingHandler.ReserveSeat)
+		bookings.POST("/bulk-reserve", admission, bookingHandler.BulkReserve)
+		bookings.POST("/purchase", idempotencyMiddleware.IdempotencyKey(), bookingHandler.PurchaseBooking)
+		bookings.GET("/my-bookings", bookingHandler.GetMyBookings)
+		bookings.GET("/job/:job_id", bookingHandler.GetJobStatus)
+		bookings.GET("/:id", bookingHandler.GetBooking)
+		bookings.DELETE("/:id", bookingHandler.CancelBooking)
 
-	// Public: browsers can't send auth headers on WebSockets, and it only streams
-	// seat status, which GET /events/:id/seats already serves without auth.
-	// Browsers connect here directly (not via Vercel), so this is a real per-visitor limit.
-	api.GET("/ws", rateLimiter.PerIP("ws", 30, time.Minute), wsHandler.HandleWebSocket)
+		// Public: browsers can't send auth headers on WebSockets, and it only streams
+		// seat status, which GET /events/:id/seats already serves without auth.
+		// Browsers connect here directly (not via Vercel), so this is a real per-visitor limit.
+		api.GET("/ws", rateLimiter.PerIP("ws", 30, time.Minute), wsHandler.HandleWebSocket)
+	}
 
 	return router
 }

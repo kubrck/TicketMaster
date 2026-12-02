@@ -59,7 +59,7 @@
  Browser ──────► │ React app (static files only)          │
    │             └────────────────────────────────────────┘
    │
-   │  /api/* (HTTPS, CORS) and WebSocket, both direct   ┌──── Render, Docker, Singapore ────┐
+   │  /api/v1/* (HTTPS, CORS) and WebSocket, both direct   ┌──── Render, Docker, Singapore ────┐
    └──────────────────────────────────────────────────► │ Go server (Gin)                    │
                                                         │ middleware → handlers → services   │
                                                         │ → repositories  + background jobs  │
@@ -73,7 +73,7 @@
 ```
 
 - **Code layers:** `internal/handlers` (HTTP) → `internal/services` (business rules) → `internal/repository` (SQL) → `internal/database`.
-- **Vercel only serves the page.** The browser calls the API on Render directly (`https://ticketmaster-l6oa.onrender.com/api`, allowed by CORS) and opens the WebSocket there too. Auth is a bearer token, not a cookie, so allowing any origin is safe. (It used to go through a Vercel `/api` rewrite; see §13.10 for why that stopped.)
+- **Vercel only serves the page.** The browser calls the API on Render directly (`https://ticketmaster-l6oa.onrender.com/api/v1`, allowed by CORS) and opens the WebSocket there too. Auth is a bearer token, not a cookie, so allowing any origin is safe. (It used to go through a Vercel `/api` rewrite; see §13.10 for why that stopped.)
 - **Everything runs in Singapore** (Render, Neon `ap-southeast-1`, Upstash `ap-southeast-1`), because each booking makes several database and Redis calls and the distance between them matters.
 
 ---
@@ -132,16 +132,18 @@ return 1
 
 | Access | Routes |
 |---|---|
-| **Public** | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/events`, `GET /api/events/:id`, `GET /api/events/:id/seats`, `GET /api/ws`, `/health`, `/metrics`, `/docs` |
-| **Logged in** | `GET /api/auth/me`, `POST /api/bookings/reserve`, `POST /api/bookings/bulk-reserve`, `POST /api/bookings/purchase`, `GET /api/bookings/my-bookings`, `GET /api/bookings/:id`, `DELETE /api/bookings/:id`, `GET /api/bookings/job/:job_id` |
-| **Admin** | `POST /api/venues`, `GET /api/venues`, `GET /api/venues/:id`, `POST /api/events`, **`DELETE /api/events/:id`**, `GET /api/admin/users`, `POST /api/admin/users/:id/promote` and `/demote`, `GET /api/admin/queue-metrics` |
+| **Public** | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `GET /api/v1/events`, `GET /api/v1/events/:id`, `GET /api/v1/events/:id/seats`, `GET /api/v1/ws`, `/health`, `/metrics`, `/docs` |
+| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/bulk-reserve`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id` |
+| **Admin** | `POST /api/v1/venues`, `GET /api/v1/venues`, `GET /api/v1/venues/:id`, `POST /api/v1/events`, **`DELETE /api/v1/events/:id`**, `GET /api/v1/admin/users`, `POST /api/v1/admin/users/:id/promote` and `/demote`, `GET /api/v1/admin/queue-metrics` |
+
+**Versioning:** every endpoint lives under **`/api/v1`**. The old unversioned `/api/...` paths still work as a **deprecated alias**: same handlers, same rate-limit budgets, and responses carry `Deprecation: true` and `Link: </api/v1>; rel="successor-version"`. A breaking change would go in `/api/v2` while `/api/v1` keeps serving existing clients; once traffic to the old version stops, it's removed.
 
 ---
 
 ## 5. User journey
 
 ### 5.1 Opening the site
-- **Vercel serves the React app.** `AuthContext` looks for a saved `token` in `localStorage` and verifies it with `GET /api/auth/me`. If the token is invalid or expired, the saved login is cleared.
+- **Vercel serves the React app.** `AuthContext` looks for a saved `token` in `localStorage` and verifies it with `GET /api/v1/auth/me`. If the token is invalid or expired, the saved login is cleared.
 - **All API calls go through one axios client** ([`frontend/src/services/api.ts`](frontend/src/services/api.ts)):
   - it adds `Authorization: Bearer <token>`
   - a **401** logs the user out and redirects to `/login`
@@ -163,9 +165,9 @@ token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 ### 5.3 Browsing
 | Call | Data source | Notes |
 |---|---|---|
-| `GET /api/events` | Postgres | Not cached; sorted by date |
-| `GET /api/events/:id` | **Redis** `event:<id>` (1 h), else Postgres | The cache is cleared on every booking change |
-| `GET /api/events/:id/seats` | Postgres | Every seat plus counts: available, reserved, sold |
+| `GET /api/v1/events` | Postgres | Not cached; sorted by date |
+| `GET /api/v1/events/:id` | **Redis** `event:<id>` (1 h), else Postgres | The cache is cleared on every booking change |
+| `GET /api/v1/events/:id/seats` | Postgres | Every seat plus counts: available, reserved, sold |
 
 - **"Seats left" (`available_seats`) is computed on every read:**
   ```sql
@@ -195,9 +197,9 @@ p.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, status)
 ```
 - **The hub sends to local subscribers** and publishes to the Redis channel `websocket:seat_updates`, so other instances forward it to their clients.
 - **Measured live: 126 ms** from reservation to update. The page also re-fetches every 30 s as a fallback.
-- **`/api/ws` is public,** because browsers can't send auth headers on WebSockets, and seat status is already public through `/events/:id/seats`.
+- **`/api/v1/ws` is public,** because browsers can't send auth headers on WebSockets, and seat status is already public through `/events/:id/seats`.
 
-### 5.5 Reserving a seat: `POST /api/bookings/reserve`
+### 5.5 Reserving a seat: `POST /api/v1/bookings/reserve`
 **Step 1, admission control** ([`rate_limiter.go`](internal/middleware/rate_limiter.go)). Redis counters per **event** (5000 per 60 s) and per **user** (10 per 60 s), shared with bulk-reserve. Over either limit, the request gets **429** *"This event is receiving high demand"*. This protects the database during a ticket drop. If Redis is down, in-memory counters are used instead.
 > The README says "sliding windows", but this endpoint uses **fixed-window counters** (Redis `INCR` with an expiry). A sliding-window script exists for an unused "virtual waiting room" middleware.
 
@@ -232,12 +234,12 @@ COMMIT;      -- any error → ROLLBACK, so nothing is half-done
 
 **Why double-booking is impossible:** only one transaction can hold the seat's row lock; the status check happens while holding it; and the booking and seat change commit together or not at all. Bookings for **different seats** of the same event no longer block each other (§13.1).
 
-### 5.6 My Tickets: `GET /api/bookings/my-bookings`
+### 5.6 My Tickets: `GET /api/v1/bookings/my-bookings`
 - **One SQL join** returns each booking with its event title, date, seat number and venue.
 - **Held bookings** show a *"min left to pay"* countdown, updated every 30 s, plus **Pay** and **Cancel** buttons.
 - **Purchased bookings** show **Confirmed**; cancelled and expired ones are listed under past bookings.
 
-### 5.7 Purchasing: `POST /api/bookings/purchase`
+### 5.7 Purchasing: `POST /api/v1/bookings/purchase`
 **The frontend sends `Idempotency-Key: purchase-<booking id>`**, the same key for every attempt to pay for that booking.
 
 **1. The idempotency middleware** ([`idempotency.go`](internal/middleware/idempotency.go)). Keys are **scoped to the logged-in user**:
@@ -269,7 +271,7 @@ lockKey  := fmt.Sprintf("idempotency:lock:%v:%s", userID, idempotencyKey)
 
 **7. Clear the cache, publish** (the seat turns **sold** everywhere), and return **200**.
 
-### 5.8 Cancelling: `DELETE /api/bookings/:id`
+### 5.8 Cancelling: `DELETE /api/v1/bookings/:id`
 Only **your own `reserved`** bookings can be cancelled; purchased tickets can't. In one transaction, the booking becomes `cancelled` and the seat becomes `available`. Then the booking leaves the expiry queue, the cache is cleared, and the change is published so live maps show the seat free.
 
 ### 5.9 State machines
@@ -290,7 +292,7 @@ Booking:  reserved ──► purchased | cancelled | expired
   ```sql
   UPDATE users SET role = 'admin' WHERE email = '…';
   ```
-- **After that, an admin can promote others** with `POST /api/admin/users/:id/promote` (or `/demote`). The person must log in again, because the role is in the JWT.
+- **After that, an admin can promote others** with `POST /api/v1/admin/users/:id/promote` (or `/demote`). The person must log in again, because the role is in the JWT.
 
 ### 6.2 Two layers of protection
 | Layer | Where | Purpose |
@@ -303,14 +305,14 @@ if !exists || role != "admin" {
     c.JSON(403, gin.H{"error": "admin access required"}); c.Abort(); return
 }
 ```
-**Interview line: "The UI hides it; the server enforces it."** A regular user calling `POST /api/events` or `DELETE /api/events/:id` directly gets 403. The smoke test checks both.
+**Interview line: "The UI hides it; the server enforces it."** A regular user calling `POST /api/v1/events` or `DELETE /api/v1/events/:id` directly gets 403. The smoke test checks both.
 
 ### 6.3 The admin page (`/admin`)
 [`AdminPage.tsx`](frontend/src/pages/AdminPage.tsx) has three sections.
 
-**1. Venue:** `POST /api/venues` with name, address and capacity. The new venue is selected automatically in the event form.
+**1. Venue:** `POST /api/v1/venues` with name, address and capacity. The new venue is selected automatically in the event form.
 
-**2. Event:** `POST /api/events` with venue, title, description, date and time (sent as UTC), price and number of seats.
+**2. Event:** `POST /api/v1/events` with venue, title, description, date and time (sent as UTC), price and number of seats.
 - **The UI caps seats** at the venue's capacity, and at most 500 to keep the free database small.
 - **The server inserts the event and all its seats in one transaction, with one SQL statement:**
   ```sql
@@ -322,7 +324,7 @@ if !exists || role != "admin" {
 
 **3. Events:** a list of every event, each with a **Delete** button.
 - Click **Delete**, then **Confirm delete**. It's inline, with no browser pop-up.
-- `DELETE /api/events/:id` has a guard so one click can't wipe customers' purchases:
+- `DELETE /api/v1/events/:id` has a guard so one click can't wipe customers' purchases:
   ```sql
   DELETE FROM events e WHERE e.id = $1
     AND ($2 /* force */ OR NOT EXISTS (
@@ -336,7 +338,7 @@ if !exists || role != "admin" {
 These are available in Swagger at `/docs`:
 - list users, promote and demote
 - list venues
-- `GET /api/admin/queue-metrics` (Kafka queue lengths and dead-letter counts)
+- `GET /api/v1/admin/queue-metrics` (Kafka queue lengths and dead-letter counts)
 
 Admins can also browse and book like any user.
 
@@ -365,7 +367,7 @@ With `KAFKA_BROKERS` set:
 1. **`/reserve` and `/purchase` return 202 Accepted** with a `job_id` immediately.
 2. **The command is written to a Kafka topic** (`booking-commands` / `purchase-commands`).
 3. **A worker consumes it and runs the same service code** (`ReserveSeat` / `PurchaseBooking`). It writes the result to Redis as `job:status:<id>` (kept 24 h), retries up to `QUEUE_MAX_RETRIES` times, then moves the job to a **dead-letter topic** (`*-dlq`).
-4. **The frontend polls** `GET /api/bookings/job/:id` until the job is done (`waitForJobCompletion`).
+4. **The frontend polls** `GET /api/v1/bookings/job/:id` until the job is done (`waitForJobCompletion`).
 5. **Booking events** go to `booking-events`. The consumer group `booking-event-consumers` clears the cache and sends the WebSocket updates. Malformed events go to `booking-events-dlq`.
 6. **A queue monitor** logs alerts when queue lengths or dead-letter counts pass their thresholds.
 
@@ -456,10 +458,11 @@ Delete a user  → their bookings
 
 | Test | What it proves | Run it |
 |---|---|---|
-| `scripts/smoke_test.sh` | **23 end-to-end checks**: health, **CORS preflight**, admin, venue and event creation, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Deletes everything it created. Uses 15 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
+| `scripts/smoke_test.sh` | **24 end-to-end checks**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Deletes everything it created. Uses 15 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
 | `TestReserveSeatConcurrentBuyers` | **50 goroutines race for one seat** against real Postgres. Checks exactly 1 winner, 49 clean rejections, 1 active booking, the right seats held and free, **1 seat left** (computed count), and exactly 1 live update. Passes under `-race`. | below |
 | `TestReserveSeatTicketLimit` | **One buyer fires 12 reservations at once**: exactly 10 succeed and 2 get the ticket-limit error. It caught a real bug in the first version (below). | below |
 | `TestDeleteEventProtectsSoldTickets` | An event with a sold ticket is refused without `force`, the purchase survives, the forced delete removes everything, and a second delete gets "not found" | below |
+| WebSocket load test (local script, not in the repo) | **60,000 concurrent WebSocket clients on one server instance** (Dec 2, 8-core laptop, no Kafka): all 60,000 connected in 10.6 s, every seat update reached **all 60,000** in 5 of 5 rounds (p50 164–309 ms, p99 under 440 ms), 0 dropped, about **20 KB per connection** (1.2 GB peak), 0 errors. Each simulated client gets its own IP (`CF-Connecting-IP`) so the 30-per-IP connect limit doesn't stop it, and they're spread over 4 loopback addresses, because one address only allows about 28K connections to one port. | Ran locally; script kept private |
 
 ```bash
 set -a && . ./.env && set +a
@@ -526,13 +529,17 @@ The admin page for venues and events, and event deletion with the sold-ticket gu
 - **Fix:** the browser now calls the API on Render directly. The backend sends CORS headers (any origin is fine because auth is a bearer token, not a cookie), and the CSP allows the Render host. Side benefit: each visitor now gets their own rate-limit bucket instead of sharing Vercel's IP.
 - **Lesson:** a proxy you don't control is a dependency; check whose error page you're looking at before debugging your own code.
 
+### 13.11 API versioning (Dec 2)
+- All routes moved under `/api/v1`; the frontend, Swagger and the smoke test use it.
+- `/api` stays as a deprecated alias (`Deprecation` and `Link` headers), so nothing that used the old paths broke. Both prefixes are registered from one loop over the same handlers and middleware, and the rate-limit and idempotency keys don't include the path, so a client can't double its budget by switching prefixes.
+
 ---
 
 ## 14. Still open: honest gaps
 
 | # | Gap | Notes |
 |---|---|---|
-| 1 | **"50K+ concurrent requests" was never measured** | Only the README says it; the load tests go up to 100 users and no results are saved. Remove it from your resume, or run k6 with Kafka locally and use the real number. |
+| 1 | **Say "60K concurrent WebSocket connections", not "50K+ concurrent requests"** | **60K concurrent WebSocket connections is measured** (§12): one instance, on a laptop. HTTP throughput is only measured on Render's free plan (about 120–200 API requests per second). The README's "50K+ concurrent requests through Kafka" is a different claim, and nothing has measured it. |
 | 2 | **Kafka isn't running in the demo** | The code path exists, but no free managed Kafka is available. |
 | 3 | **No read replica is configured** | Read/write routing exists (`GetReadDB`, read-your-writes markers); `DB_READ_URL` is unset. |
 | 4 | **Tokens can't be revoked** | JWTs live 24 h in `localStorage`; a logout or password change doesn't end old sessions. Rotating `JWT_SECRET` on Render logs everyone out. |
@@ -572,6 +579,9 @@ A limit of 10 tickets per account per event, enforced inside the reservation tra
 **"How do you stop password guessing?"**
 bcrypt makes each guess slow, login returns the same error for a wrong email or a wrong password, and login/register are limited to 20 per IP per minute in Redis. The browser calls the API directly, so that limit is per visitor.
 
+**"How do you version the API?"**
+URL versioning: everything is under `/api/v1`. The unversioned `/api` still works but marks responses `Deprecation: true` with a `Link` to `/api/v1`, so old clients get a migration window instead of breaking. A breaking change would go in `/api/v2` alongside v1. I chose the URL over a header because it's visible in logs and easy to route and cache.
+
 **"How is admin access enforced?"**
 The role is inside the signed JWT. The UI hides admin pages, but the server's `RequireAdmin` middleware is what enforces it; calling admin endpoints directly as a user returns 403.
 
@@ -581,4 +591,4 @@ Measure real load with k6 and Kafka; add a read replica; add Redis-based seat ho
 ### Resume bullets (accurate as of now)
 > • Built a ticketing backend in Go with an async booking pipeline on Kafka (202 Accepted, retries, dead-letter topics) and a synchronous fallback; deployed live on Render, Vercel, Neon and Upstash.
 > • Prevented double-booking and duplicate charges with PostgreSQL row-level locks (`SELECT … FOR UPDATE NOWAIT`) and per-user Redis idempotency keys, proven by a concurrent integration test (50 simultaneous buyers, exactly 1 wins); removed an event-row lock hotspot that serialized all bookings per event.
-> • Delivered real-time seat maps via WebSocket broadcasts with Redis pub/sub fan-out across instances; smoothed ticket-drop spikes with Redis per-event and per-user admission control and caching, with read/write routing ready for PostgreSQL read replicas.
+> • Delivered real-time seat maps via WebSocket broadcasts with Redis pub/sub fan-out across instances, load-tested to 60K concurrent connections on a single instance (every update delivered to all 60K, p99 < 440 ms, ~20 KB per connection); smoothed ticket-drop spikes with Redis per-event and per-user admission control and caching, with read/write routing ready for PostgreSQL read replicas.

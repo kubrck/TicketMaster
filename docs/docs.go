@@ -920,7 +920,7 @@ const docTemplate = `{
 var SwaggerInfo = &swag.Spec{
 	Version:          "1.0",
 	Host:             "", // empty: Try it out calls whichever host serves these docs
-	BasePath:         "/api",
+	BasePath:         "/api/v1",
 	Schemes:          []string{},
 	Title:            "Event Ticketing System API",
 	Description:      "A high-concurrency event ticketing system with seat booking, row-level locking, idempotent purchases (simulated payments unless Stripe is configured), real-time WebSocket seat maps, and optional async processing via Kafka.",

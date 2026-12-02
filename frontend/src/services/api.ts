@@ -2,7 +2,7 @@
  * API Service - Handles all HTTP requests to the backend
  * 
  * Uses VITE_API_URL environment variable for production deployments.
- * Falls back to '/api' for local development (proxied by Vite).
+ * Falls back to '/api/v1' for local development (proxied by Vite).
  */
 
 import axios from 'axios';
@@ -13,14 +13,14 @@ import type { ApiError } from '@/types';
 // Vercel's /api rewrite forwards (429), and direct calls give each visitor their own
 // rate-limit bucket instead of sharing Vercel's IP. In dev, Vite proxies /api.
 const API_BASE_URL = import.meta.env.VITE_API_URL
-  || (import.meta.env.PROD ? 'https://ticketmaster-l6oa.onrender.com/api' : '/api');
+  || (import.meta.env.PROD ? 'https://ticketmaster-l6oa.onrender.com/api/v1' : '/api/v1');
 
 // Vercel rewrites can't proxy WebSockets either, so production connects to Render directly.
 // In dev, Vite proxies /api/ws.
 export const WS_URL = import.meta.env.VITE_WS_URL
   || (import.meta.env.PROD
-    ? 'wss://ticketmaster-l6oa.onrender.com/api/ws'
-    : `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`);
+    ? 'wss://ticketmaster-l6oa.onrender.com/api/v1/ws'
+    : `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/ws`);
 
 const api = axios.create({
   baseURL: API_BASE_URL,

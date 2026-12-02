@@ -17,14 +17,14 @@ trap cleanup EXIT
 fails=0
 check() { if [ "$2" = "$3" ]; then echo "  PASS  $1"; else echo "  FAIL  $1 (expected $3, got $2)"; fails=$((fails+1)); fi; }
 req() { curl -s -o /tmp/smoke_body -w '%{http_code}' -H 'Content-Type: application/json' "$@"; }
-login() { req -X POST "$BASE/api/auth/login" -d "{\"email\":\"$1\",\"password\":\"$PASS\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
+login() { req -X POST "$BASE/api/v1/auth/login" -d "{\"email\":\"$1\",\"password\":\"$PASS\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
 # Sign-up returns a token, so new users skip a separate login: the API allows 20 auth calls per IP per minute
-signup() { req -X POST "$BASE/api/auth/register" -d "{\"email\":\"$1\",\"password\":\"$PASS\",\"full_name\":\"$2\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
+signup() { req -X POST "$BASE/api/v1/auth/register" -d "{\"email\":\"$1\",\"password\":\"$PASS\",\"full_name\":\"$2\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
 
 echo "Target: $BASE"
 check "health" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health")" 200
 # The browser calls the API cross-origin, so a login preflight must pass CORS.
-check "CORS preflight" "$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS -H 'Origin: https://ticket-master-ruby.vercel.app' -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: authorization, content-type, idempotency-key' "$BASE/api/auth/login")" 204
+check "CORS preflight" "$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS -H 'Origin: https://ticket-master-ruby.vercel.app' -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: authorization, content-type, idempotency-key' "$BASE/api/v1/auth/login")" 204
 
 signup "$ADMIN_EMAIL" "Demo Admin" >/dev/null
 psql "$DATABASE_URL" -qtAc "UPDATE users SET role='admin' WHERE email='$ADMIN_EMAIL'" >/dev/null
@@ -32,47 +32,48 @@ ADMIN=$(login "$ADMIN_EMAIL")   # re-login so the JWT carries the admin role
 check "admin login" "$([ "$ADMIN" != null ] && echo ok)" ok
 AUTH=(-H "Authorization: Bearer $ADMIN")
 
-check "create venue" "$(req "${AUTH[@]}" -X POST "$BASE/api/venues" -d '{"name":"Smoke Arena","address":"1 Test St","capacity":100}')" 201
+check "create venue" "$(req "${AUTH[@]}" -X POST "$BASE/api/v1/venues" -d '{"name":"Smoke Arena","address":"1 Test St","capacity":100}')" 201
 VENUE=$(jq -r .id /tmp/smoke_body)
-check "create event" "$(req "${AUTH[@]}" -X POST "$BASE/api/events" -d "{\"venue_id\":\"$VENUE\",\"title\":\"Smoke Test Concert\",\"event_date\":\"2027-06-01T19:00:00Z\",\"ticket_price\":49.99,\"total_seats\":20}")" 201
+check "create event" "$(req "${AUTH[@]}" -X POST "$BASE/api/v1/events" -d "{\"venue_id\":\"$VENUE\",\"title\":\"Smoke Test Concert\",\"event_date\":\"2027-06-01T19:00:00Z\",\"ticket_price\":49.99,\"total_seats\":20}")" 201
 EVENT=$(jq -r .id /tmp/smoke_body)
-check "list events (public)" "$(req "$BASE/api/events")" 200
-check "event seats (public)" "$(req "$BASE/api/events/$EVENT/seats")" 200
+check "list events (public)" "$(req "$BASE/api/v1/events")" 200
+check "legacy /api alias still works" "$(req "$BASE/api/events")" 200
+check "event seats (public)" "$(req "$BASE/api/v1/events/$EVENT/seats")" 200
 SEAT=$(jq -r '(.seats // .)[0].seat_number' /tmp/smoke_body)
 
 U1="$RUN-user1@example.com"; U2="$RUN-user2@example.com"
 T1=$(signup "$U1" "User One"); T2=$(signup "$U2" "User Two")
-check "weak password refused" "$(req -X POST "$BASE/api/auth/register" -d "{\"email\":\"$RUN-weak@example.com\",\"password\":\"1234567\",\"full_name\":\"Weak\"}")" 400
+check "weak password refused" "$(req -X POST "$BASE/api/v1/auth/register" -d "{\"email\":\"$RUN-weak@example.com\",\"password\":\"1234567\",\"full_name\":\"Weak\"}")" 400
 
 # 10 users race for the same seat: exactly one must win
 for i in $(seq 1 10); do RACER[$i]=$(signup "$RUN-race$i@example.com" "Racer $i"); done
 for i in $(seq 1 10); do
   curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer ${RACER[$i]}" -H 'Content-Type: application/json' \
-    -X POST "$BASE/api/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT\"}" &
+    -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT\"}" &
 done > /tmp/smoke_race; wait
 check "concurrent reserve: exactly 1 winner of 10" "$(grep -cE '^20[01]$' /tmp/smoke_race)" 1
 
-SEAT2=$(req "$BASE/api/events/$EVENT/seats" >/dev/null; jq -r '[(.seats // .)[] | select(.status=="available")][0].seat_number' /tmp/smoke_body)
-code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT2\"}")
+SEAT2=$(req "$BASE/api/v1/events/$EVENT/seats" >/dev/null; jq -r '[(.seats // .)[] | select(.status=="available")][0].seat_number' /tmp/smoke_body)
+code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT2\"}")
 check "user1 reserves $SEAT2" "$([[ $code == 20[01] ]] && echo ok)" ok
 BOOKING=$(jq -r '.id // .booking.id // .booking_id' /tmp/smoke_body)
-code=$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT2\"}")
+code=$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT2\"}")
 check "user2 blocked from same seat" "$([[ $code == 4* ]] && echo ok)" ok
 
 KEY="smoke-$RANDOM-$RANDOM"
-check "purchase" "$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")" 200
+check "purchase" "$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")" 200
 first=$(cat /tmp/smoke_body)
-check "retried purchase (same key) replays" "$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")" 200
+check "retried purchase (same key) replays" "$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")" 200
 check "replay returns identical response" "$([ "$first" = "$(cat /tmp/smoke_body)" ] && echo same)" same
-check "my-bookings" "$(req -H "Authorization: Bearer $T1" "$BASE/api/bookings/my-bookings")" 200
+check "my-bookings" "$(req -H "Authorization: Bearer $T1" "$BASE/api/v1/bookings/my-bookings")" 200
 check "booking is purchased" "$(jq -r '[.[] | select(.id=="'"$BOOKING"'")][0].status' /tmp/smoke_body)" purchased
-check "non-admin cannot create venue" "$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/venues" -d '{"name":"x","address":"x","capacity":1}')" 403
-code=$(req -H "Authorization: Bearer $T2" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
+check "non-admin cannot create venue" "$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/venues" -d '{"name":"x","address":"x","capacity":1}')" 403
+code=$(req -H "Authorization: Bearer $T2" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
 check "another user's same key is not replayed" "$([ "$code" != 200 ] && ! grep -q "$BOOKING" /tmp/smoke_body && echo ok)" ok
-check "bulk reserve over the 10-ticket limit refused" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/bookings/bulk-reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[$(seq -s, -f '"R2-S%g"' 1 11)]}")" 400
-check "non-admin cannot delete event" "$(req -H "Authorization: Bearer $T1" -X DELETE "$BASE/api/events/$EVENT")" 403
-check "delete event with a sale is refused" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/events/$EVENT")" 409
-check "forced delete removes it" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/events/$EVENT?force=true")" 204
-check "deleted event is gone" "$(req "$BASE/api/events/$EVENT")" 404
+check "bulk reserve over the 10-ticket limit refused" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/bulk-reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[$(seq -s, -f '"R2-S%g"' 1 11)]}")" 400
+check "non-admin cannot delete event" "$(req -H "Authorization: Bearer $T1" -X DELETE "$BASE/api/v1/events/$EVENT")" 403
+check "delete event with a sale is refused" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/v1/events/$EVENT")" 409
+check "forced delete removes it" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/v1/events/$EVENT?force=true")" 204
+check "deleted event is gone" "$(req "$BASE/api/v1/events/$EVENT")" 404
 
 echo; [ $fails -eq 0 ] && echo "ALL PASSED" || echo "$fails FAILED"; exit $fails
