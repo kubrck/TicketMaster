@@ -24,6 +24,7 @@ func SetupRoutes(
 	cfg *config.Config,
 	redisClient *redis.Client,
 	hub *websocket.Hub,
+	q *queue.Queue,
 ) *gin.Engine {
 	gin.SetMode(cfg.Server.GinMode)
 	router := gin.New()
@@ -68,8 +69,6 @@ func SetupRoutes(
 	seatRepo := repository.NewSeatRepository()
 	bookingRepo := repository.NewBookingRepository()
 
-	q := queue.NewQueue(cfg, redisClient)
-	q.SetMaxRetries(cfg.Queue.MaxRetries)
 	var bookingQueue *queue.Queue
 	if q.Enabled() {
 		bookingQueue = q

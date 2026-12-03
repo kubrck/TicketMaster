@@ -85,7 +85,10 @@ func main() {
 		go releaseWorker.Run(ctx)
 	}
 
-	if q := queue.NewQueue(cfg, redisClient); q.Enabled() {
+	// One queue per process, shared with the HTTP handlers: creating a queue joins the Kafka
+	// consumer groups, and a second, idle member would be assigned partitions it never reads.
+	q := queue.NewQueue(cfg, redisClient)
+	if q.Enabled() {
 		q.SetMaxRetries(cfg.Queue.MaxRetries)
 		defer q.Close()
 		if producer, err := kafka.NewProducer(cfg); err == nil && producer.Enabled() {
@@ -106,7 +109,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Server.Port,
-		Handler:      routes.SetupRoutes(cfg, redisClient, hub),
+		Handler:      routes.SetupRoutes(cfg, redisClient, hub, q),
 		ReadTimeout:  time.Duration(cfg.Server.ReadTimeoutSec) * time.Second,
 		WriteTimeout: time.Duration(cfg.Server.WriteTimeoutSec) * time.Second,
 		IdleTimeout:  time.Duration(cfg.Server.IdleTimeoutSec) * time.Second,

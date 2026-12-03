@@ -5,13 +5,16 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8080:8080"
-    env_file:
-      - .env
+    # Self-contained on purpose: no env_file, because .env holds the live Neon and Upstash
+    # URLs, and DATABASE_URL/REDIS_URL take precedence over DB_HOST/REDIS_HOST.
     environment:
-      # Override for Docker networking
-      - DB_HOST=postgres
-      - REDIS_HOST=redis
+      - PORT=8080
+      - GIN_MODE=release
+      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/event_ticketing?sslmode=disable
+      - REDIS_URL=redis://redis:6379
       - KAFKA_BROKERS=kafka:9092
+      - JWT_SECRET=local-docker-dev-secret
+      - RUN_MIGRATIONS_ON_START=true
     depends_on:
       postgres:
         condition: service_healthy
@@ -34,11 +37,8 @@ services:
       context: .
       dockerfile: Dockerfile
     command: ["./migrate"]
-    env_file:
-      - .env
     environment:
-      # Override for Docker networking
-      - DB_HOST=postgres
+      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/event_ticketing?sslmode=disable
     depends_on:
       postgres:
         condition: service_healthy
@@ -82,30 +82,31 @@ services:
       - ticketmaster-network
 
   kafka:
-    image: bitnami/kafka:3.7
+    # Official Apache image: Bitnami stopped publishing free public images in 2025.
+    image: apache/kafka:3.7.0
     ports:
       - "9092:9092"
     environment:
-      - KAFKA_CFG_NODE_ID=1
-      - KAFKA_CFG_PROCESS_ROLES=broker,controller
-      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
-      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
-      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
-      - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
-      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
-      - KAFKA_CFG_INTER_BROKER_LISTENER_NAME=PLAINTEXT
-      - KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR=1
-      - KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1
-      - KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR=1
-      - KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE=true
-      - KAFKA_CFG_NUM_PARTITIONS=6
-      - KAFKA_KRAFT_CLUSTER_ID=abcdefghijklmnopqrstuv
-      - ALLOW_PLAINTEXT_LISTENER=yes
+      - KAFKA_NODE_ID=1
+      - KAFKA_PROCESS_ROLES=broker,controller
+      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      - KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      - KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
+      - KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0
+      - KAFKA_AUTO_CREATE_TOPICS_ENABLE=true
+      - KAFKA_NUM_PARTITIONS=6
+      - CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk
       - KAFKA_HEAP_OPTS=-Xms256m -Xmx512m
-      - KAFKA_CFG_LOG_RETENTION_BYTES=104857600
-      - KAFKA_CFG_LOG_SEGMENT_BYTES=52428800
+      - KAFKA_LOG_RETENTION_BYTES=104857600
+      - KAFKA_LOG_SEGMENT_BYTES=52428800
     healthcheck:
-      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
       interval: 10s
       timeout: 10s
       retries: 10

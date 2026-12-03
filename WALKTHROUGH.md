@@ -366,12 +366,16 @@ A held seat that isn't paid for within **10 minutes** is released by two mechani
 With `KAFKA_BROKERS` set:
 1. **`/reserve` and `/purchase` return 202 Accepted** with a `job_id` immediately.
 2. **The command is written to a Kafka topic** (`booking-commands` / `purchase-commands`).
-3. **A worker consumes it and runs the same service code** (`ReserveSeat` / `PurchaseBooking`). It writes the result to Redis as `job:status:<id>` (kept 24 h), retries up to `QUEUE_MAX_RETRIES` times, then moves the job to a **dead-letter topic** (`*-dlq`).
+3. **A worker consumes it and runs the same service code** (`ReserveSeat` / `PurchaseBooking`). It writes the result to Redis as `job:status:<id>` (kept 24 h).
+   - **Permanent "no"s** (seat taken, ticket limit, expired booking) mark the job `failed` immediately.
+   - **Temporary errors** (seat lock busy, database hiccup) are retried up to `QUEUE_MAX_RETRIES` times, then the job moves to a **dead-letter topic** (`*-dlq`).
+   - **Messages are keyed by event ID,** so one event's bookings stay in order on one partition.
+   - **Offsets are committed after every message, and the worker skips jobs that already finished,** so a crash replays at most one message, harmlessly (at-least-once delivery with an idempotent consumer).
 4. **The frontend polls** `GET /api/v1/bookings/job/:id` until the job is done (`waitForJobCompletion`).
 5. **Booking events** go to `booking-events`. The consumer group `booking-event-consumers` clears the cache and sends the WebSocket updates. Malformed events go to `booking-events-dlq`.
 6. **A queue monitor** logs alerts when queue lengths or dead-letter counts pass their thresholds.
 
-**Why it's off in the demo:** no free managed Kafka exists anymore. It runs locally with `docker compose` (`make up`).
+**Why it's off in the demo:** no free host fits it. Railway's free plan gives about 100 MB of RAM, and a Kafka broker needs roughly 0.5–1 GB. Aiven's free tier has 5 topics and would need password/TLS support added to the client. **It runs locally:** `docker compose up -d --build` starts Postgres, Redis, Kafka (the official `apache/kafka` image) and the API on `localhost:8080`, all self-contained. It doesn't read `.env`, so it never touches Neon or Upstash. `docker compose down -v` removes it.
 
 ---
 
@@ -533,6 +537,14 @@ The admin page for venues and events, and event deletion with the sold-ticket gu
 - All routes moved under `/api/v1`; the frontend, Swagger and the smoke test use it.
 - `/api` stays as a deprecated alias (`Deprecation` and `Link` headers), so nothing that used the old paths broke. Both prefixes are registered from one loop over the same handlers and middleware, and the rate-limit and idempotency keys don't include the path, so a client can't double its budget by switching prefixes.
 
+### 13.12 Kafka bugs found by running it locally (Dec 3)
+Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing, then a hard crash) found four bugs. None of them affected the live site, which runs without Kafka.
+- **Half the partitions were never read.** `routes.go` created a second queue, and creating a queue joins the consumer group. Kafka gave that idle member 3 of the 6 partitions, so bookings for any event hashed there sat unprocessed forever. **Fix:** one queue per process, created in `main.go` and passed to the routes.
+- **Every failure was retried, then dead-lettered.** A normal "seat already taken" was retried 3 times and landed in the DLQ, which is meant for jobs that broke. **Fix:** permanent errors mark the job `failed`; only temporary ones retry (`isPermanentBookingError`, with a unit test).
+- **The queue-depth metric only went up,** because failed messages never decremented it. Fixed by the same change: once the outcome is recorded, the message counts as handled.
+- **A crash replayed old jobs.** Offsets were only committed when a consumer-group generation ended, and that commit also skipped one message if nothing had been read. After a `SIGKILL`, the last round's successful jobs were re-run and flipped to `failed`; a released seat could even have been reserved again. **Fix:** commit after every message, and skip jobs whose status is already final (idempotent consumer). Verified: after a crash, statuses are unchanged and nothing is reprocessed.
+- **The local Docker setup itself:** `docker-compose.yml` loaded `.env` (the live Neon and Upstash URLs win over `DB_HOST`/`REDIS_HOST`), and its Bitnami Kafka image is no longer published. It's now self-contained and uses `apache/kafka:3.7.0`.
+
 ---
 
 ## 14. Still open: honest gaps
@@ -581,6 +593,9 @@ bcrypt makes each guess slow, login returns the same error for a wrong email or 
 
 **"How do you version the API?"**
 URL versioning: everything is under `/api/v1`. The unversioned `/api` still works but marks responses `Deprecation: true` with a `Link` to `/api/v1`, so old clients get a migration window instead of breaking. A breaking change would go in `/api/v2` alongside v1. I chose the URL over a header because it's visible in logs and easy to route and cache.
+
+**"What happens if a Kafka worker crashes mid-job?"**
+Delivery is at-least-once: the offset is committed after each message, so a crash replays at most the one in flight. The worker is idempotent: it checks the job's status in Redis and skips jobs that already finished. The database is the final safety net, because the seat row lock means a replayed reservation can't double-book. I found this by actually killing the worker locally: before the fix, a crash re-ran a whole batch and flipped successful jobs to "failed".
 
 **"How is admin access enforced?"**
 The role is inside the signed JWT. The UI hides admin pages, but the server's `RequireAdmin` middleware is what enforces it; calling admin endpoints directly as a user returns 403.

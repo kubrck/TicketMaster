@@ -330,34 +330,28 @@ func (q *Queue) runConsumerGroup(ctx context.Context, group *kafkago.ConsumerGro
 				defer reader.Close()
 
 				reader.SetOffset(offset)
-				currentOffset := offset
 
 				for {
 					msg, err := reader.ReadMessage(genCtx)
 					if err != nil {
-						if errors.Is(err, kafkago.ErrGenerationEnded) {
-							gen.CommitOffsets(map[string]map[int]int64{topic: {partition: currentOffset + 1}})
-							return
-						}
-						if errors.Is(err, context.Canceled) {
+						if errors.Is(err, kafkago.ErrGenerationEnded) || errors.Is(err, context.Canceled) {
 							return
 						}
 						continue
 					}
 
 					var job BookingJob
-					if err := json.Unmarshal(msg.Value, &job); err != nil {
-						currentOffset = msg.Offset
-						continue
+					if err := json.Unmarshal(msg.Value, &job); err == nil {
+						messageID := fmt.Sprintf("%d:%d", msg.Partition, msg.Offset)
+						if err := handler(genCtx, &job, messageID); err != nil {
+							continue // the outcome couldn't be recorded: leave this message uncommitted
+						}
+						q.bumpCounter(ctx, depthKey, -1)
 					}
 
-					messageID := fmt.Sprintf("%d:%d", msg.Partition, msg.Offset)
-					if err := handler(genCtx, &job, messageID); err != nil {
-						continue
-					}
-
-					q.bumpCounter(ctx, depthKey, -1)
-					currentOffset = msg.Offset
+					// Commit after every message, so a crash replays at most this one; the
+					// workers skip jobs that already finished, so that replay is harmless.
+					_ = gen.CommitOffsets(map[string]map[int]int64{topic: {partition: msg.Offset + 1}})
 				}
 			})
 		}
@@ -413,34 +407,28 @@ func (q *Queue) runPurchaseConsumerGroup(ctx context.Context, group *kafkago.Con
 				defer reader.Close()
 
 				reader.SetOffset(offset)
-				currentOffset := offset
 
 				for {
 					msg, err := reader.ReadMessage(genCtx)
 					if err != nil {
-						if errors.Is(err, kafkago.ErrGenerationEnded) {
-							gen.CommitOffsets(map[string]map[int]int64{topic: {partition: currentOffset + 1}})
-							return
-						}
-						if errors.Is(err, context.Canceled) {
+						if errors.Is(err, kafkago.ErrGenerationEnded) || errors.Is(err, context.Canceled) {
 							return
 						}
 						continue
 					}
 
 					var job PurchaseJob
-					if err := json.Unmarshal(msg.Value, &job); err != nil {
-						currentOffset = msg.Offset
-						continue
+					if err := json.Unmarshal(msg.Value, &job); err == nil {
+						messageID := fmt.Sprintf("%d:%d", msg.Partition, msg.Offset)
+						if err := handler(genCtx, &job, messageID); err != nil {
+							continue // the outcome couldn't be recorded: leave this message uncommitted
+						}
+						q.bumpCounter(ctx, depthKey, -1)
 					}
 
-					messageID := fmt.Sprintf("%d:%d", msg.Partition, msg.Offset)
-					if err := handler(genCtx, &job, messageID); err != nil {
-						continue
-					}
-
-					q.bumpCounter(ctx, depthKey, -1)
-					currentOffset = msg.Offset
+					// Commit after every message, so a crash replays at most this one; the
+					// workers skip jobs that already finished, so that replay is harmless.
+					_ = gen.CommitOffsets(map[string]map[int]int64{topic: {partition: msg.Offset + 1}})
 				}
 			})
 		}
@@ -490,6 +478,13 @@ func (q *Queue) GetJobStatus(ctx context.Context, jobID uuid.UUID) (*JobStatus, 
 	}
 
 	return nil, ErrJobNotFound
+}
+
+// IsJobFinished reports whether a job already reached a final status, so a message
+// redelivered after a crash can be skipped instead of run twice.
+func (q *Queue) IsJobFinished(ctx context.Context, jobID uuid.UUID) bool {
+	s, err := q.GetJobStatus(ctx, jobID)
+	return err == nil && (s.Status == JobStatusCompleted || s.Status == JobStatusFailed || s.Status == JobStatusDeadLetter)
 }
 
 func (q *Queue) CompleteJob(ctx context.Context, jobID, bookingID uuid.UUID) error {

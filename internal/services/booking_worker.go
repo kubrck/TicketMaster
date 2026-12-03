@@ -2,7 +2,7 @@ package services
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log"
 
 	"event-ticketing-system/internal/config"
@@ -38,17 +38,21 @@ func NewBookingWorker(
 
 func (w *BookingWorker) StartBookingWorker(ctx context.Context) {
 	log.Println("Starting booking worker with ConsumerGroup API...")
-	
+
 	handler := func(ctx context.Context, job *queue.BookingJob, messageID string) error {
 		return w.processBookingJob(ctx, job, messageID)
 	}
-	
+
 	if err := w.queue.StartBookingConsumer(ctx, handler); err != nil {
 		log.Printf("Failed to start booking consumer: %v", err)
 	}
 }
 
 func (w *BookingWorker) processBookingJob(ctx context.Context, job *queue.BookingJob, messageID string) error {
+	if w.queue.IsJobFinished(ctx, job.ID) {
+		return nil // redelivered after a crash; it already ran
+	}
+
 	req := &models.ReserveSeatRequest{
 		EventID:    job.EventID,
 		SeatNumber: job.SeatNumber,
@@ -56,8 +60,13 @@ func (w *BookingWorker) processBookingJob(ctx context.Context, job *queue.Bookin
 
 	booking, err := w.bookingService.ReserveSeat(ctx, job.UserID, req)
 	if err != nil {
-		_ = w.queue.HandleBookingJobFailure(ctx, job, err.Error())
-		return fmt.Errorf("failed to reserve seat: %w", err)
+		// A definite "no" (seat taken, limit reached) fails the job now; retrying can't change
+		// the answer and would fill the dead-letter queue with normal outcomes. Returning nil
+		// once the failure is recorded lets the consumer count the message as handled.
+		if isPermanentBookingError(err) {
+			return w.queue.FailJob(ctx, job.ID, err.Error())
+		}
+		return w.queue.HandleBookingJobFailure(ctx, job, err.Error())
 	}
 
 	_ = w.queue.CompleteJob(ctx, job.ID, booking.ID)
@@ -93,21 +102,27 @@ func NewPurchaseWorker(
 
 func (w *PurchaseWorker) StartPurchaseWorker(ctx context.Context) {
 	log.Println("Starting purchase worker with ConsumerGroup API...")
-	
+
 	handler := func(ctx context.Context, job *queue.PurchaseJob, messageID string) error {
 		return w.processPurchaseJob(ctx, job, messageID)
 	}
-	
+
 	if err := w.queue.StartPurchaseConsumer(ctx, handler); err != nil {
 		log.Printf("Failed to start purchase consumer: %v", err)
 	}
 }
 
 func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.PurchaseJob, messageID string) error {
+	if w.queue.IsJobFinished(ctx, job.ID) {
+		return nil // redelivered after a crash; it already ran
+	}
+
 	booking, err := w.bookingService.PurchaseBooking(ctx, job.UserID, job.BookingID)
 	if err != nil {
-		_ = w.queue.HandlePurchaseJobFailure(ctx, job, err.Error())
-		return fmt.Errorf("failed to purchase booking: %w", err)
+		if isPermanentBookingError(err) {
+			return w.queue.FailJob(ctx, job.ID, err.Error())
+		}
+		return w.queue.HandlePurchaseJobFailure(ctx, job, err.Error())
 	}
 
 	_ = w.queue.CompleteJob(ctx, job.ID, booking.ID)
@@ -118,4 +133,18 @@ func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.Purc
 
 	log.Printf("Successfully processed purchase job %s for booking %s", job.ID, job.BookingID)
 	return nil
+}
+
+// isPermanentBookingError reports whether retrying could never succeed. Lock contention
+// (ErrSeatBeingBooked) and database errors are temporary, so they are retried.
+func isPermanentBookingError(err error) bool {
+	for _, permanent := range []error{
+		ErrSeatNotAvailable, ErrNoAvailableSeats, ErrTicketLimit, repository.ErrEventNotFound,
+		ErrBookingNotFound, ErrUnauthorized, ErrNotReserved, ErrBookingExpired,
+	} {
+		if errors.Is(err, permanent) {
+			return true
+		}
+	}
+	return false
 }
