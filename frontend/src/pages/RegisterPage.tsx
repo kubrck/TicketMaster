@@ -6,11 +6,12 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { Button, Input, Card } from '@/components/ui';
+import { GoogleSignInButton } from '@/components/GoogleSignInButton';
 import styles from './RegisterPage.module.css';
 
 export function RegisterPage() {
   const navigate = useNavigate();
-  const { register, isAuthenticated } = useAuth();
+  const { register, loginWithGoogle, isAuthenticated } = useAuth();
   
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -118,6 +119,20 @@ export function RegisterPage() {
               Create account
             </Button>
           </form>
+
+          <GoogleSignInButton
+            text="signup_with"
+            onError={setError}
+            onCredential={async (credential) => {
+              setError('');
+              try {
+                await loginWithGoogle(credential);
+                navigate('/', { replace: true });
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Google sign-in failed');
+              }
+            }}
+          />
         </Card.Content>
         
         <Card.Footer className={styles.footer}>

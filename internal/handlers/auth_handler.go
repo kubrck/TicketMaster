@@ -89,6 +89,50 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+// GoogleLoginRequest carries the ID token that Sign in with Google gives the browser.
+type GoogleLoginRequest struct {
+	Credential string `json:"credential" binding:"required"`
+}
+
+// GoogleLogin godoc
+// @Summary      Sign in with Google
+// @Description  Exchanges a Google ID token for this API's JWT. Links an existing account with the same email only if Google has verified that email; otherwise creates an account.
+// @Tags         auth
+// @Accept       json
+// @Produce      json
+// @Param        request body GoogleLoginRequest true "Google ID token"
+// @Success      200 {object} models.AuthResponse
+// @Failure      400 {object} map[string]string "Invalid request body"
+// @Failure      401 {object} map[string]string "Invalid Google token"
+// @Failure      403 {object} map[string]string "Email not verified by Google"
+// @Failure      404 {object} map[string]string "Google sign-in not configured"
+// @Failure      409 {object} map[string]string "Account linked to another Google account"
+// @Failure      500 {object} map[string]string "Internal server error"
+// @Router       /auth/google [post]
+func (h *AuthHandler) GoogleLogin(c *gin.Context) {
+	var req GoogleLoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	response, err := h.authService.GoogleLogin(c.Request.Context(), req.Credential)
+	switch {
+	case err == nil:
+		c.JSON(http.StatusOK, response)
+	case errors.Is(err, services.ErrGoogleDisabled):
+		c.JSON(http.StatusNotFound, gin.H{"error": "google sign-in is not configured"})
+	case errors.Is(err, services.ErrInvalidGoogleToken):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid google sign-in"})
+	case errors.Is(err, services.ErrGoogleEmailUnverified):
+		c.JSON(http.StatusForbidden, gin.H{"error": "google has not verified this email"})
+	case errors.Is(err, repository.ErrOtherGoogleAccount):
+		c.JSON(http.StatusConflict, gin.H{"error": "this account is linked to a different google account"})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "google sign-in failed"})
+	}
+}
+
 // GetMe godoc
 // @Summary      Get current user profile
 // @Description  Returns the authenticated user's profile information

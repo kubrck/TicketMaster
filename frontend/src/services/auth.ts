@@ -31,6 +31,14 @@ export async function register(data: RegisterRequest): Promise<AuthResponse> {
 }
 
 /**
+ * Sign in with a Google ID token (from the "Sign in with Google" button)
+ */
+export async function googleLogin(credential: string): Promise<AuthResponse> {
+  const response = await api.post<AuthResponse>('/auth/google', { credential });
+  return response.data;
+}
+
+/**
  * Get current authenticated user
  * 
  * @returns User object of the currently logged in user

@@ -18,6 +18,8 @@ import (
 var (
 	ErrUserNotFound = errors.New("user not found")
 	ErrUserExists   = errors.New("user already exists")
+	// ErrOtherGoogleAccount: the user is already linked to a different Google account.
+	ErrOtherGoogleAccount = errors.New("user is linked to another google account")
 )
 
 // UserRepository handles database operations for users.
@@ -31,8 +33,8 @@ func NewUserRepository() *UserRepository {
 // Create inserts a new user into the database.
 func (r *UserRepository) Create(ctx context.Context, user *models.User) error {
 	const query = `
-		INSERT INTO users (id, email, password_hash, full_name, role, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO users (id, email, password_hash, full_name, role, created_at, updated_at, google_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''))
 		RETURNING id, created_at, updated_at
 	`
 
@@ -51,6 +53,7 @@ func (r *UserRepository) Create(ctx context.Context, user *models.User) error {
 		user.Role,
 		user.CreatedAt,
 		user.UpdatedAt,
+		user.GoogleID,
 	).Scan(&user.ID, &user.CreatedAt, &user.UpdatedAt)
 
 	if err != nil {
@@ -90,6 +93,49 @@ func (r *UserRepository) FindByEmail(ctx context.Context, email string) (*models
 	}
 
 	return user, nil
+}
+
+// FindByGoogleID retrieves the user linked to a Google account (the ID token's sub).
+func (r *UserRepository) FindByGoogleID(ctx context.Context, googleID string) (*models.User, error) {
+	const query = `
+		SELECT id, email, password_hash, full_name, role, created_at, updated_at
+		FROM users
+		WHERE google_id = $1
+	`
+
+	user := &models.User{}
+	err := database.DB.QueryRowContext(ctx, query, googleID).Scan(
+		&user.ID,
+		&user.Email,
+		&user.PasswordHash,
+		&user.FullName,
+		&user.Role,
+		&user.CreatedAt,
+		&user.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrUserNotFound
+		}
+		return nil, fmt.Errorf("find user by google id: %w", err)
+	}
+	user.GoogleID = googleID
+	return user, nil
+}
+
+// LinkGoogleID links a Google account to an existing user that isn't linked to one yet.
+func (r *UserRepository) LinkGoogleID(ctx context.Context, userID uuid.UUID, googleID string) error {
+	const query = `UPDATE users SET google_id = $1, updated_at = $2 WHERE id = $3 AND google_id IS NULL`
+	result, err := database.DB.ExecContext(ctx, query, googleID, time.Now(), userID)
+	if err != nil {
+		return fmt.Errorf("link google id: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("get rows affected: %w", err)
+	} else if n == 0 {
+		return ErrOtherGoogleAccount
+	}
+	return nil
 }
 
 // FindByID retrieves a user by their UUID.

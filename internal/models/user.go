@@ -17,6 +17,7 @@ type User struct {
 	ID           uuid.UUID `json:"id" db:"id"`
 	Email        string    `json:"email" db:"email"`
 	PasswordHash string    `json:"-" db:"password_hash"`
+	GoogleID     string    `json:"-" db:"google_id"` // only set when creating; reads don't load it
 	FullName     string    `json:"full_name" db:"full_name"`
 	Role         UserRole  `json:"role" db:"role"`
 	CreatedAt    time.Time `json:"created_at" db:"created_at"`

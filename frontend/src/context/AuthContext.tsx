@@ -23,6 +23,7 @@ interface AuthContextType {
   isLoading: boolean;
   login: (credentials: LoginRequest) => Promise<void>;
   register: (data: RegisterRequest) => Promise<void>;
+  loginWithGoogle: (credential: string) => Promise<void>;
   logout: () => void;
 }
 
@@ -99,6 +100,16 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setUser(response.user);
   }, []);
 
+  // Google sign-in: the API verifies Google's ID token and returns our own token
+  const loginWithGoogle = useCallback(async (credential: string) => {
+    const response = await authService.googleLogin(credential);
+
+    localStorage.setItem('token', response.token);
+    localStorage.setItem('user', JSON.stringify(response.user));
+
+    setUser(response.user);
+  }, []);
+
   // Logout function
   const logout = useCallback(() => {
     authService.logout();
@@ -112,6 +123,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     isLoading,
     login,
     register,
+    loginWithGoogle,
     logout,
   };
 

@@ -16,24 +16,33 @@ import (
 
 // Sentinel errors for auth service operations.
 var (
-	ErrUserExists       = errors.New("user already exists")
-	ErrInvalidCreds     = errors.New("invalid credentials")
-	ErrAlreadyAdmin     = errors.New("user is already an admin")
-	ErrAlreadyRegular   = errors.New("user is already a regular user")
+	ErrUserExists     = errors.New("user already exists")
+	ErrInvalidCreds   = errors.New("invalid credentials")
+	ErrAlreadyAdmin   = errors.New("user is already an admin")
+	ErrAlreadyRegular = errors.New("user is already a regular user")
+	// ErrGoogleDisabled: GOOGLE_CLIENT_ID isn't set.
+	ErrGoogleDisabled = errors.New("google sign-in is not configured")
+	// ErrGoogleEmailUnverified: Google hasn't verified the email, so it can't prove who owns the account.
+	ErrGoogleEmailUnverified = errors.New("google has not verified this email")
 )
 
 // AuthService handles authentication and user management operations.
 type AuthService struct {
 	userRepo *repository.UserRepository
 	config   *config.Config
+	google   *GoogleVerifier // nil when Google sign-in is off
 }
 
 // NewAuthService creates a new AuthService instance.
 func NewAuthService(userRepo *repository.UserRepository, cfg *config.Config) *AuthService {
-	return &AuthService{
+	s := &AuthService{
 		userRepo: userRepo,
 		config:   cfg,
 	}
+	if cfg.GoogleClientID != "" {
+		s.google = NewGoogleVerifier(cfg.GoogleClientID)
+	}
+	return s
 }
 
 // Register creates a new user account and returns authentication response with JWT token.
@@ -96,6 +105,65 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest) (*mod
 		User:  user,
 		Token: token,
 	}, nil
+}
+
+// GoogleLogin signs in with a Google ID token. A known Google account signs in directly; otherwise
+// the token's email must be verified by Google, and it either links the existing account with
+// that email or creates a new one (without a password).
+func (s *AuthService) GoogleLogin(ctx context.Context, credential string) (*models.AuthResponse, error) {
+	if s.google == nil {
+		return nil, ErrGoogleDisabled
+	}
+	claims, err := s.google.Verify(ctx, credential)
+	if err != nil {
+		return nil, err
+	}
+
+	user, err := s.userRepo.FindByGoogleID(ctx, claims.Subject)
+	if errors.Is(err, repository.ErrUserNotFound) {
+		user, err = s.linkOrCreateGoogleUser(ctx, claims)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	token, err := jwt.GenerateToken(user.ID, user.Email, string(user.Role), s.config.JWT.Secret, s.config.JWT.ExpiryHours)
+	if err != nil {
+		return nil, fmt.Errorf("generate token: %w", err)
+	}
+	return &models.AuthResponse{User: user, Token: token}, nil
+}
+
+func (s *AuthService) linkOrCreateGoogleUser(ctx context.Context, claims *GoogleClaims) (*models.User, error) {
+	if !claims.EmailVerified {
+		return nil, ErrGoogleEmailUnverified
+	}
+
+	user, err := s.userRepo.FindByEmail(ctx, claims.Email)
+	if err == nil {
+		if err := s.userRepo.LinkGoogleID(ctx, user.ID, claims.Subject); err != nil {
+			return nil, err
+		}
+		return user, nil
+	}
+	if !errors.Is(err, repository.ErrUserNotFound) {
+		return nil, fmt.Errorf("find user: %w", err)
+	}
+
+	name := claims.Name
+	if name == "" {
+		name = claims.Email
+	}
+	user = &models.User{
+		Email:    claims.Email,
+		FullName: name,
+		Role:     models.RoleUser,
+		GoogleID: claims.Subject,
+	}
+	if err := s.userRepo.Create(ctx, user); err != nil {
+		return nil, fmt.Errorf("create user: %w", err)
+	}
+	return user, nil
 }
 
 // GetUserByID retrieves a user by their UUID.

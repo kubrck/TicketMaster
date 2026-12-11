@@ -6,12 +6,13 @@ import { useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { Button, Input, Card } from '@/components/ui';
+import { GoogleSignInButton } from '@/components/GoogleSignInButton';
 import styles from './LoginPage.module.css';
 
 export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { login, isAuthenticated } = useAuth();
+  const { login, loginWithGoogle, isAuthenticated } = useAuth();
   
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -87,6 +88,20 @@ export function LoginPage() {
               Log in
             </Button>
           </form>
+
+          <GoogleSignInButton
+            text="signin_with"
+            onError={setError}
+            onCredential={async (credential) => {
+              setError('');
+              try {
+                await loginWithGoogle(credential);
+                navigate((location.state as { from?: string })?.from || '/', { replace: true });
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Google sign-in failed');
+              }
+            }}
+          />
         </Card.Content>
         
         <Card.Footer className={styles.footer}>

@@ -19,7 +19,7 @@
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' 'sha256-GZVWvZxtSeNlf6GKz2fYh3UjBLr9PTc6+7f4ynYqSI8=' https://checkout.razorpay.com; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://*.razorpay.com; connect-src 'self' https://ticketmaster-l6oa.onrender.com wss://ticketmaster-l6oa.onrender.com https://api.razorpay.com https://lumberjack.razorpay.com; frame-src https://api.razorpay.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+          "value": "default-src 'self'; script-src 'self' 'sha256-GZVWvZxtSeNlf6GKz2fYh3UjBLr9PTc6+7f4ynYqSI8=' https://checkout.razorpay.com https://accounts.google.com/gsi/client; style-src 'self' https://fonts.googleapis.com https://accounts.google.com/gsi/style; font-src https://fonts.gstatic.com; img-src 'self' data: https://*.razorpay.com; connect-src 'self' https://ticketmaster-l6oa.onrender.com wss://ticketmaster-l6oa.onrender.com https://api.razorpay.com https://lumberjack.razorpay.com https://accounts.google.com/gsi/; frame-src https://api.razorpay.com https://accounts.google.com/gsi/; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         },
         {
           "key": "X-Frame-Options",

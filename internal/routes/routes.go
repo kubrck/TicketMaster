@@ -118,6 +118,7 @@ func SetupRoutes(
 		auth.Use(rateLimiter.PerIP("auth", 20, time.Minute))
 		auth.POST("/register", authHandler.Register)
 		auth.POST("/login", authHandler.Login)
+		auth.POST("/google", authHandler.GoogleLogin)
 
 		api.GET("/events", rateLimiter.SimpleRateLimit(), eventHandler.ListEvents)
 		api.GET("/events/:id", rateLimiter.SimpleRateLimit(), eventHandler.GetEvent)

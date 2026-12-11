@@ -27,6 +27,8 @@ type Config struct {
 	Queue     QueueConfig
 	WebSocket WebSocketConfig
 	Razorpay  RazorpayConfig
+	// GoogleClientID is the OAuth web client ID that Google sign-in tokens must be issued for; empty turns Google sign-in off.
+	GoogleClientID string
 }
 
 type ServerConfig struct {
@@ -128,13 +130,13 @@ func (j JWTConfig) ExpiryDuration() time.Duration {
 }
 
 type BookingConfig struct {
-	ReservationTimeoutMinutes      int
-	AdmissionWindowSec             int
-	AdmissionEventLimit            int
-	AdmissionClientLimit           int
-	ExpiryReleaseConcurrency       int
-	ExpiryReleasePartitionCount    int
-	ExpiryReleasePartitionOffset   int
+	ReservationTimeoutMinutes    int
+	AdmissionWindowSec           int
+	AdmissionEventLimit          int
+	AdmissionClientLimit         int
+	ExpiryReleaseConcurrency     int
+	ExpiryReleasePartitionCount  int
+	ExpiryReleasePartitionOffset int
 }
 
 func (b BookingConfig) ReservationTimeout() time.Duration {
@@ -266,6 +268,7 @@ func Load() (*Config, error) {
 			WebhookSecret: getEnv("RAZORPAY_WEBHOOK_SECRET", ""),
 			Currency:      getEnv("RAZORPAY_CURRENCY", "INR"),
 		},
+		GoogleClientID: getEnv("GOOGLE_CLIENT_ID", ""),
 	}
 
 	var err error
