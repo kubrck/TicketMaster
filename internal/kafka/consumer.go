@@ -28,6 +28,7 @@ type BookingEventConsumer struct {
 	reader    *kafkago.Reader
 	dlqWriter *kafkago.Writer
 	enabled   bool
+	dialer    *kafkago.Dialer
 	brokers   []string
 	groupID   string
 	topic     string
@@ -46,12 +47,14 @@ func NewBookingEventConsumer(cfg *config.Config, groupID string) *BookingEventCo
 	consumer := &BookingEventConsumer{
 		dlqWriter: &kafkago.Writer{
 			Addr:                   kafkago.TCP(cfg.Kafka.Brokers...),
+			Transport:              cfg.Kafka.Transport,
 			Topic:                  cfg.Kafka.BookingEventsDLQTopic,
 			RequiredAcks:           kafkaRequiredAcks(cfg.Kafka.RequiredAcks),
 			AllowAutoTopicCreation: true,
 			Balancer:               &kafkago.Hash{},
 		},
 		enabled:  true,
+		dialer:   cfg.Kafka.Dialer,
 		brokers:  cfg.Kafka.Brokers,
 		groupID:  groupID,
 		topic:    cfg.Kafka.BookingEventsTopic,
@@ -123,6 +126,7 @@ func (c *BookingEventConsumer) Fetch(ctx context.Context) (*ConsumedBookingEvent
 func (c *BookingEventConsumer) newReader() *kafkago.Reader {
 	return kafkago.NewReader(kafkago.ReaderConfig{
 		Brokers:        c.brokers,
+		Dialer:         c.dialer,
 		GroupID:        c.groupID,
 		Topic:          c.topic,
 		MinBytes:       1,

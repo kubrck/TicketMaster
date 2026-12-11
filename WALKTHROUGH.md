@@ -375,7 +375,7 @@ With `KAFKA_BROKERS` set:
 5. **Booking events** go to `booking-events`. The consumer group `booking-event-consumers` clears the cache and sends the WebSocket updates. Malformed events go to `booking-events-dlq`.
 6. **A queue monitor** logs alerts when queue lengths or dead-letter counts pass their thresholds.
 
-**Why it's off in the demo:** no free host fits it. Railway's free plan gives about 100 MB of RAM, and a Kafka broker needs roughly 0.5–1 GB. Aiven's free tier has 5 topics and would need password/TLS support added to the client. **It runs locally:** `docker compose up -d --build` starts Postgres, Redis, Kafka (the official `apache/kafka` image) and the API on `localhost:8080`, all self-contained. It doesn't read `.env`, so it never touches Neon or Upstash. `docker compose down -v` removes it.
+**Managed Kafka:** the client supports SASL (PLAIN, SCRAM-SHA-256/512) over TLS, so it can use Aiven's free Kafka (5 topics, 2 partitions: the three dead-letter topics share one). Setup is in the README. If the broker can't be reached, `/reserve` and `/purchase` fall back to synchronous processing after 3 s. Aiven powers a free service off after about 24 h without traffic, and without the fallback bookings would fail. **It runs locally:** `docker compose up -d --build` starts Postgres, Redis, Kafka (the official `apache/kafka` image) and the API on `localhost:8080`, all self-contained. It doesn't read `.env`, so it never touches Neon or Upstash. `docker compose down -v` removes it.
 
 ---
 

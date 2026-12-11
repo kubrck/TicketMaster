@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -21,15 +22,15 @@ func EnsureTopics(ctx context.Context, cfg *config.Config) error {
 	ensureCtx, cancel := context.WithTimeout(ctx, topicEnsureTimeout)
 	defer cancel()
 
-	conn, err := kafkago.DialContext(ensureCtx, "tcp", cfg.Kafka.Brokers[0])
-	if err != nil {
-		return fmt.Errorf("dial kafka broker %s: %w", cfg.Kafka.Brokers[0], err)
-	}
-	defer conn.Close()
-
-	existingTopics, err := readTopicSet(conn)
+	// The admin client sends CreateTopics to the controller, which a plain broker connection doesn't.
+	client := &kafkago.Client{Addr: kafkago.TCP(cfg.Kafka.Brokers...), Transport: cfg.Kafka.Transport}
+	meta, err := client.Metadata(ensureCtx, &kafkago.MetadataRequest{})
 	if err != nil {
 		return fmt.Errorf("read kafka topics: %w", err)
+	}
+	existingTopics := make(map[string]struct{}, len(meta.Topics))
+	for _, topic := range meta.Topics {
+		existingTopics[topic.Name] = struct{}{}
 	}
 
 	topicConfigs := missingTopicConfigs(cfg, existingTopics)
@@ -37,27 +38,17 @@ func EnsureTopics(ctx context.Context, cfg *config.Config) error {
 		return nil
 	}
 
-	if err := conn.CreateTopics(topicConfigs...); err != nil {
+	resp, err := client.CreateTopics(ensureCtx, &kafkago.CreateTopicsRequest{Topics: topicConfigs})
+	if err != nil {
 		return fmt.Errorf("create kafka topics: %w", err)
 	}
-
 	for _, topic := range topicConfigs {
+		if topicErr := resp.Errors[topic.Topic]; topicErr != nil && !errors.Is(topicErr, kafkago.TopicAlreadyExists) {
+			return fmt.Errorf("create kafka topic %s: %w", topic.Topic, topicErr)
+		}
 		log.Printf("Kafka topic ensured: %s partitions=%d replication_factor=%d", topic.Topic, topic.NumPartitions, topic.ReplicationFactor)
 	}
 	return nil
-}
-
-func readTopicSet(conn *kafkago.Conn) (map[string]struct{}, error) {
-	partitions, err := conn.ReadPartitions()
-	if err != nil {
-		return nil, err
-	}
-
-	topics := make(map[string]struct{}, len(partitions))
-	for _, partition := range partitions {
-		topics[partition.Topic] = struct{}{}
-	}
-	return topics, nil
 }
 
 func missingTopicConfigs(cfg *config.Config, existingTopics map[string]struct{}) []kafkago.TopicConfig {

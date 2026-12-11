@@ -47,6 +47,7 @@ func NewProducer(cfg *config.Config) (*Producer, error) {
 
 	writer := &kafkago.Writer{
 		Addr:                   kafkago.TCP(cfg.Kafka.Brokers...),
+		Transport:              cfg.Kafka.Transport,
 		Topic:                  cfg.Kafka.BookingEventsTopic,
 		RequiredAcks:           acks,
 		Async:                  cfg.Kafka.Async,

@@ -1,8 +1,11 @@
 package handlers
 
 import (
+	"context"
 	"errors"
+	"log"
 	"net/http"
+	"time"
 
 	"event-ticketing-system/internal/middleware"
 	"event-ticketing-system/internal/models"
@@ -13,6 +16,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
+
+const enqueueTimeout = 3 * time.Second
 
 // BookingHandler handles booking-related HTTP requests.
 type BookingHandler struct {
@@ -65,16 +70,13 @@ func (h *BookingHandler) ReserveSeat(c *gin.Context) {
 			SeatNumber: req.SeatNumber,
 		}
 
-		if err := h.queue.EnqueueBookingJob(c.Request.Context(), job); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to queue booking request"})
+		if err := h.enqueue(c, func(ctx context.Context) error { return h.queue.EnqueueBookingJob(ctx, job) }); err == nil {
+			c.JSON(http.StatusAccepted, gin.H{
+				"message": "booking request received, processing...",
+				"job_id":  job.ID,
+			})
 			return
 		}
-
-		c.JSON(http.StatusAccepted, gin.H{
-			"message": "booking request received, processing...",
-			"job_id":  job.ID,
-		})
-		return
 	}
 
 	booking, err := h.bookingService.ReserveSeat(c.Request.Context(), userID, &req)
@@ -84,6 +86,19 @@ func (h *BookingHandler) ReserveSeat(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, booking)
+}
+
+// enqueue hands a job to Kafka, but gives up quickly so the caller can process it synchronously:
+// a free-tier broker that is powered off must not take bookings down with it. The frontend
+// accepts both the 202 job response and the synchronous result.
+func (h *BookingHandler) enqueue(c *gin.Context, send func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), enqueueTimeout)
+	defer cancel()
+	err := send(ctx)
+	if err != nil {
+		log.Printf("Kafka enqueue failed, processing synchronously: %v", err)
+	}
+	return err
 }
 
 func (h *BookingHandler) handleReservationError(c *gin.Context, err error) {
@@ -142,16 +157,13 @@ func (h *BookingHandler) PurchaseBooking(c *gin.Context) {
 			IdempotencyKey: idempotencyKey,
 		}
 
-		if err := h.queue.EnqueuePurchaseJob(c.Request.Context(), job); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to queue purchase request"})
+		if err := h.enqueue(c, func(ctx context.Context) error { return h.queue.EnqueuePurchaseJob(ctx, job) }); err == nil {
+			c.JSON(http.StatusAccepted, gin.H{
+				"message": "purchase request received, processing...",
+				"job_id":  job.ID,
+			})
 			return
 		}
-
-		c.JSON(http.StatusAccepted, gin.H{
-			"message": "purchase request received, processing...",
-			"job_id":  job.ID,
-		})
-		return
 	}
 
 	booking, err := h.bookingService.PurchaseBooking(c.Request.Context(), userID, req.BookingID)

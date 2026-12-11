@@ -97,6 +97,7 @@ type Queue struct {
 
 	kafkaEnabled bool
 	brokers      []string
+	dialer       *kafkago.Dialer
 
 	bookingTopic  string
 	purchaseTopic string
@@ -144,18 +145,19 @@ func NewQueue(cfg *config.Config, redisClient *redis.Client) *Queue {
 		if len(cfg.Kafka.Brokers) > 0 {
 			q.kafkaEnabled = true
 			q.brokers = cfg.Kafka.Brokers
-			q.bookingWriter = newKafkaWriter(cfg.Kafka.Brokers, q.bookingTopic)
-			q.purchaseWriter = newKafkaWriter(cfg.Kafka.Brokers, q.purchaseTopic)
-			q.bookingDLQW = newKafkaWriter(cfg.Kafka.Brokers, q.bookingDLQ)
-			q.purchaseDLQW = newKafkaWriter(cfg.Kafka.Brokers, q.purchaseDLQ)
+			q.dialer = cfg.Kafka.Dialer
+			q.bookingWriter = newKafkaWriter(cfg.Kafka, q.bookingTopic)
+			q.purchaseWriter = newKafkaWriter(cfg.Kafka, q.purchaseTopic)
+			q.bookingDLQW = newKafkaWriter(cfg.Kafka, q.bookingDLQ)
+			q.purchaseDLQW = newKafkaWriter(cfg.Kafka, q.purchaseDLQ)
 
 			var err error
-			q.bookingGroup, err = newConsumerGroup(cfg.Kafka.Brokers, "booking-workers", []string{q.bookingTopic})
+			q.bookingGroup, err = newConsumerGroup(cfg.Kafka, "booking-workers", []string{q.bookingTopic})
 			if err != nil {
 				q.kafkaEnabled = false
 				return q
 			}
-			q.purchaseGroup, err = newConsumerGroup(cfg.Kafka.Brokers, "purchase-workers", []string{q.purchaseTopic})
+			q.purchaseGroup, err = newConsumerGroup(cfg.Kafka, "purchase-workers", []string{q.purchaseTopic})
 			if err != nil {
 				q.kafkaEnabled = false
 				return q
@@ -166,9 +168,10 @@ func NewQueue(cfg *config.Config, redisClient *redis.Client) *Queue {
 	return q
 }
 
-func newKafkaWriter(brokers []string, topic string) *kafkago.Writer {
+func newKafkaWriter(kc config.KafkaConfig, topic string) *kafkago.Writer {
 	return &kafkago.Writer{
-		Addr:                   kafkago.TCP(brokers...),
+		Addr:                   kafkago.TCP(kc.Brokers...),
+		Transport:              kc.Transport,
 		Topic:                  topic,
 		RequiredAcks:           kafkago.RequireOne,
 		AllowAutoTopicCreation: true,
@@ -176,10 +179,11 @@ func newKafkaWriter(brokers []string, topic string) *kafkago.Writer {
 	}
 }
 
-func newConsumerGroup(brokers []string, groupID string, topics []string) (*kafkago.ConsumerGroup, error) {
+func newConsumerGroup(kc config.KafkaConfig, groupID string, topics []string) (*kafkago.ConsumerGroup, error) {
 	return kafkago.NewConsumerGroup(kafkago.ConsumerGroupConfig{
 		ID:      groupID,
-		Brokers: brokers,
+		Brokers: kc.Brokers,
+		Dialer:  kc.Dialer,
 		Topics:  topics,
 	})
 }
@@ -321,6 +325,7 @@ func (q *Queue) runConsumerGroup(ctx context.Context, group *kafkago.ConsumerGro
 			gen.Start(func(genCtx context.Context) {
 				reader := kafkago.NewReader(kafkago.ReaderConfig{
 					Brokers:   q.brokers,
+					Dialer:    q.dialer,
 					Topic:     topic,
 					Partition: partition,
 					MinBytes:  1,
@@ -398,6 +403,7 @@ func (q *Queue) runPurchaseConsumerGroup(ctx context.Context, group *kafkago.Con
 			gen.Start(func(genCtx context.Context) {
 				reader := kafkago.NewReader(kafkago.ReaderConfig{
 					Brokers:   q.brokers,
+					Dialer:    q.dialer,
 					Topic:     topic,
 					Partition: partition,
 					MinBytes:  1,

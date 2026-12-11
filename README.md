@@ -111,6 +111,25 @@ The system uses PostgreSQL's `SELECT FOR UPDATE` with `NOWAIT` to prevent double
 
 **Event-Aware Admission Control**: Reservation requests are admitted by event ID using Redis-backed sliding windows. Configure with `BOOKING_ADMISSION_WINDOW_SEC`, `BOOKING_ADMISSION_EVENT_LIMIT`, and `BOOKING_ADMISSION_CLIENT_LIMIT`.
 
+## Managed Kafka on Aiven's free tier
+
+Aiven's free Kafka allows 5 topics with 2 partitions each, and powers the service off after about 24 hours without traffic. To fit, point the three dead-letter topics at one topic (4 topics in total) and use 2 partitions:
+
+```bash
+KAFKA_BROKERS=<service-uri host:port from the SASL row of Connection information>
+KAFKA_SASL_MECHANISM=scram-sha-512
+KAFKA_USERNAME=avnadmin
+KAFKA_PASSWORD=<password>
+KAFKA_CA_CERT=<contents of ca.pem>
+KAFKA_TOPIC_PARTITIONS=2
+KAFKA_BOOKING_DLQ_TOPIC=dead-letters
+KAFKA_PURCHASE_DLQ_TOPIC=dead-letters
+KAFKA_BOOKING_EVENTS_DLQ_TOPIC=dead-letters
+QUEUE_MONITOR_INTERVAL_SEC=300   # the monitor reads Redis on every tick; keeps a free Redis plan's command budget
+```
+
+Select SASL under Connection information and use the port it shows (on the free plan it is the same port as the client-certificate connection). The app creates missing topics on startup. If the log shows `Warning: ensure Kafka topics`, create `booking-events`, `booking-commands`, `purchase-commands` and `dead-letters` (2 partitions each) in the Aiven console. If Kafka can't be reached, reserve and purchase fall back to synchronous processing after 3 seconds (201 instead of 202), so a powered-off broker doesn't take bookings down.
+
 ## Railway Deployment with Kafka
 
 The Docker image is Railway-ready and listens on the `PORT` variable. It also supports Railway-style service URLs:

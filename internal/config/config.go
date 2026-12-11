@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net/url"
 	"os"
@@ -9,6 +11,10 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+	kafkago "github.com/segmentio/kafka-go"
+	"github.com/segmentio/kafka-go/sasl"
+	"github.com/segmentio/kafka-go/sasl/plain"
+	"github.com/segmentio/kafka-go/sasl/scram"
 )
 
 type Config struct {
@@ -106,6 +112,10 @@ type KafkaConfig struct {
 	Async                  bool
 	TopicPartitions        int
 	TopicReplicationFactor int
+	// Dialer (readers, consumer groups) and Transport (writers, admin client) carry the
+	// SASL/TLS settings, so every Kafka connection authenticates the same way.
+	Dialer    *kafkago.Dialer
+	Transport *kafkago.Transport
 }
 
 type JWTConfig struct {
@@ -260,7 +270,52 @@ func Load() (*Config, error) {
 		},
 	}
 
+	var err error
+	if config.Kafka.Dialer, config.Kafka.Transport, err = kafkaSecurity(
+		getEnv("KAFKA_SASL_MECHANISM", ""), getEnv("KAFKA_USERNAME", ""), getEnv("KAFKA_PASSWORD", ""),
+		getEnvAsBool("KAFKA_TLS", false), getEnv("KAFKA_CA_CERT", ""),
+	); err != nil {
+		return nil, err
+	}
+
 	return config, nil
+}
+
+// kafkaSecurity builds the connection settings for a managed Kafka (e.g. Aiven: SCRAM-SHA-512
+// over TLS with the service's CA). All empty means plaintext, as in local Docker.
+func kafkaSecurity(mechanism, username, password string, useTLS bool, caPEM string) (*kafkago.Dialer, *kafkago.Transport, error) {
+	var mech sasl.Mechanism
+	var err error
+	switch strings.ToLower(mechanism) {
+	case "":
+	case "plain":
+		mech = plain.Mechanism{Username: username, Password: password}
+	case "scram-sha-256":
+		mech, err = scram.Mechanism(scram.SHA256, username, password)
+	case "scram-sha-512":
+		mech, err = scram.Mechanism(scram.SHA512, username, password)
+	default:
+		return nil, nil, fmt.Errorf("KAFKA_SASL_MECHANISM %q: want plain, scram-sha-256 or scram-sha-512", mechanism)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("kafka sasl: %w", err)
+	}
+
+	var tlsConfig *tls.Config
+	if useTLS || caPEM != "" {
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		if caPEM != "" {
+			pool := x509.NewCertPool()
+			// Env UIs often store the PEM's newlines as a literal \n.
+			if !pool.AppendCertsFromPEM([]byte(strings.ReplaceAll(caPEM, `\n`, "\n"))) {
+				return nil, nil, fmt.Errorf("KAFKA_CA_CERT holds no valid PEM certificate")
+			}
+			tlsConfig.RootCAs = pool
+		}
+	}
+
+	dialer := &kafkago.Dialer{Timeout: 10 * time.Second, DualStack: true, SASLMechanism: mech, TLS: tlsConfig}
+	return dialer, &kafkago.Transport{SASL: mech, TLS: tlsConfig}, nil
 }
 
 func getKafkaBrokers() []string {
