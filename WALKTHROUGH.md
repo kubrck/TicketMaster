@@ -178,7 +178,7 @@ token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 - **The server checks the token itself** instead of trusting the browser: RS256 signature against Google's published certificates (cached for an hour, refetched when Google rotates keys), audience = our OAuth client ID, issuer = `accounts.google.com`, not expired.
 - **Then it picks the account:**
   - a Google account seen before (matched on `google_id`, the token's stable `sub`) signs straight in, even if its email changed;
-  - otherwise the email must be **verified by Google**. If an account with that email exists, it's linked; if not, a new `user` account is created **without a password** (an empty hash, which bcrypt never matches, so password login can't get in);
+  - otherwise the email must be **verified by Google**. If an account with that email exists, it's linked, but only when Google vouches for the address's current owner (a `@gmail.com` address, or a Workspace account with the `hd` claim); any other address could have changed hands since its Google account was made, so that gets 409 *"log in with its password"*. If no account has the email, a new `user` account is created **without a password** (an empty hash, which bcrypt never matches, so password login can't get in);
   - an account already linked to a *different* Google account is refused (409).
 - **It returns the same JWT as a password login,** so the rest of the app doesn't care how you signed in.
 - **Off unless configured:** without `GOOGLE_CLIENT_ID` (backend) and `VITE_GOOGLE_CLIENT_ID` (frontend), the endpoint returns 404 and the button isn't shown.
@@ -612,7 +612,7 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 
 ### 13.15 Sign in with Google (Dec 11)
 - The server verifies Google's ID token itself (signature against Google's certificates, audience, issuer, expiry) and issues its usual JWT, with no new Go dependency: `golang-jwt` was already there.
-- **Account takeover was the risk to design against:** linking by email only happens when Google says the email is verified, accounts are then matched by Google's stable `sub` rather than the email, and an account linked to one Google account can't be claimed by another. Google-only accounts get an empty password hash, which bcrypt never matches.
+- **Account takeover was the risk to design against:** linking by email only happens when Google says the email is verified and is authoritative for it (Gmail, or Workspace with `hd`; added after a security review, following Google's guidance), accounts are then matched by Google's stable `sub` rather than the email, and an account linked to one Google account can't be claimed by another. Google-only accounts get an empty password hash, which bcrypt never matches.
 - The CSP allows Google's sign-in hosts, and the button only appears when a client ID is configured.
 
 ---
@@ -674,7 +674,7 @@ Delivery is at-least-once: the offset is committed after each message, so a cras
 Razorpay in test mode. Clicking Pay creates a Razorpay order and extends the hold by 5 minutes; card or UPI details go from the browser straight to Razorpay. Afterwards the server asks Razorpay whether the order is paid before it records anything, so a faked "success" gets 402. A signed `order.paid` webhook covers a closed tab. If the payment lands after the hold expired, the customer keeps the seat if it's free; if someone else took it, the payment is refunded automatically.
 
 **"How does Google sign-in work, and can it take over accounts?"**
-The browser gets an ID token from Google; the server verifies its signature against Google's keys plus the audience, issuer and expiry, then issues our normal JWT. It only links to an existing account when Google says the email is verified; after that it matches on Google's stable user ID, and an account already linked to one Google account can't be claimed by another.
+The browser gets an ID token from Google; the server verifies its signature against Google's keys plus the audience, issuer and expiry, then issues our normal JWT. It only links to an existing account when Google says the email is verified and owns it (Gmail, or Workspace with the `hd` claim), because other verified addresses can change hands; after that it matches on Google's stable user ID, and an account already linked to one Google account can't be claimed by another.
 
 **"How is admin access enforced?"**
 The role is inside the signed JWT. The UI hides admin pages, but the server's `RequireAdmin` middleware is what enforces it; calling admin endpoints directly as a user returns 403.
@@ -686,4 +686,4 @@ Measure real load with k6 through Kafka; Razorpay live mode with an admin refund
 > • Built a ticketing backend in Go with an async booking pipeline on Kafka (202 Accepted, retries, dead-letter topics, SASL/TLS to managed Aiven Kafka) and a synchronous fallback; deployed live on Render, Vercel, Neon (with a read replica) and Upstash.
 > • Integrated Razorpay payments (server-side payment verification, HMAC-signed webhooks, automatic refunds for late payments) and Google sign-in (server-side ID-token verification, verified-email-only account linking).
 > • Prevented double-booking and duplicate charges with PostgreSQL row-level locks (`SELECT … FOR UPDATE NOWAIT`) and per-user Redis idempotency keys, proven by a concurrent integration test (50 simultaneous buyers, exactly 1 wins); removed an event-row lock hotspot that serialized all bookings per event.
-> • Delivered real-time seat maps via WebSocket broadcasts with Redis pub/sub fan-out across instances, load-tested to 60K concurrent connections on a single instance (every update delivered to all 60K, p99 < 440 ms, ~20 KB per connection); smoothed ticket-drop spikes with Redis per-event and per-user admission control and caching, with read/write routing ready for PostgreSQL read replicas.
+> • Delivered real-time seat maps via WebSocket broadcasts with Redis pub/sub fan-out across instances, load-tested to 60K concurrent connections on a single instance (every update delivered to all 60K, p99 < 440 ms, ~20 KB per connection); smoothed ticket-drop spikes with Redis per-event and per-user admission control and caching, and moved seat-map and event reads to a live PostgreSQL read replica, with read-your-writes routing for a user's own changes.

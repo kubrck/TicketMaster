@@ -155,7 +155,7 @@ Flow: **Pay** calls `POST /api/v1/bookings/:id/payment`, which creates a Razorpa
    ```
 3. While the OAuth app is in Testing, add test users under **Audience**, or publish it.
 
-The backend verifies Google's ID token (signature, audience, issuer, expiry) at `POST /api/v1/auth/google` and returns the usual JWT. It links an existing account only when Google has verified the email, and creates password-less accounts otherwise. Without a client ID, the endpoint returns 404 and the button is hidden.
+The backend verifies Google's ID token (signature, audience, issuer, expiry) at `POST /api/v1/auth/google` and returns the usual JWT. It links an existing account only when Google is authoritative for the email (a verified `@gmail.com` address or a Workspace account with the `hd` claim), and creates password-less accounts for new emails. Without a client ID, the endpoint returns 404 and the button is hidden.
 
 ## Railway Deployment with Kafka
 

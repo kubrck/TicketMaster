@@ -21,6 +21,7 @@ type GoogleClaims struct {
 	Email         string `json:"email"`
 	EmailVerified bool   `json:"email_verified"`
 	Name          string `json:"name"`
+	HostedDomain  string `json:"hd"` // set for Google Workspace accounts
 	jwt.RegisteredClaims
 }
 

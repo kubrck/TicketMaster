@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"event-ticketing-system/internal/config"
 	"event-ticketing-system/internal/models"
@@ -24,6 +25,8 @@ var (
 	ErrGoogleDisabled = errors.New("google sign-in is not configured")
 	// ErrGoogleEmailUnverified: Google hasn't verified the email, so it can't prove who owns the account.
 	ErrGoogleEmailUnverified = errors.New("google has not verified this email")
+	// ErrGoogleCannotLink: Google doesn't vouch for who owns this email now, so it can't claim the existing account.
+	ErrGoogleCannotLink = errors.New("google cannot prove ownership of this email")
 )
 
 // AuthService handles authentication and user management operations.
@@ -141,6 +144,11 @@ func (s *AuthService) linkOrCreateGoogleUser(ctx context.Context, claims *Google
 
 	user, err := s.userRepo.FindByEmail(ctx, claims.Email)
 	if err == nil {
+		// Google only vouches for the current owner of Gmail and Workspace addresses; another verified
+		// address may have changed hands since the Google account was made (e.g. an ex-employee's work email).
+		if !strings.HasSuffix(strings.ToLower(claims.Email), "@gmail.com") && claims.HostedDomain == "" {
+			return nil, ErrGoogleCannotLink
+		}
 		if err := s.userRepo.LinkGoogleID(ctx, user.ID, claims.Subject); err != nil {
 			return nil, err
 		}

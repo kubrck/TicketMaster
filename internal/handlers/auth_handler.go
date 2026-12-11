@@ -126,6 +126,8 @@ func (h *AuthHandler) GoogleLogin(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid google sign-in"})
 	case errors.Is(err, services.ErrGoogleEmailUnverified):
 		c.JSON(http.StatusForbidden, gin.H{"error": "google has not verified this email"})
+	case errors.Is(err, services.ErrGoogleCannotLink):
+		c.JSON(http.StatusConflict, gin.H{"error": "an account with this email already exists; log in with its password"})
 	case errors.Is(err, repository.ErrOtherGoogleAccount):
 		c.JSON(http.StatusConflict, gin.H{"error": "this account is linked to a different google account"})
 	default:

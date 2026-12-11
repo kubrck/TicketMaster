@@ -146,8 +146,13 @@ func TestGoogleLogin(t *testing.T) {
 	if _, err := svc.GoogleLogin(ctx, unverified); !errors.Is(err, ErrGoogleEmailUnverified) {
 		t.Fatalf("unverified: err = %v, want ErrGoogleEmailUnverified", err)
 	}
-	// ...a verified one links it, and the password keeps working.
-	linked, err := svc.GoogleLogin(ctx, g.token(t, "sub-pw-"+run, pwEmail, nil))
+	// ...nor can a verified non-Gmail address Google doesn't vouch for (no hd: it may have changed hands)...
+	if _, err := svc.GoogleLogin(ctx, g.token(t, "sub-pw-"+run, pwEmail, nil)); !errors.Is(err, ErrGoogleCannotLink) {
+		t.Fatalf("non-authoritative email: err = %v, want ErrGoogleCannotLink", err)
+	}
+	// ...a Workspace account (hd set) links it, and the password keeps working.
+	workspace := func(c *GoogleClaims, _ *jwt.Token) { c.HostedDomain = "example.com" }
+	linked, err := svc.GoogleLogin(ctx, g.token(t, "sub-pw-"+run, pwEmail, workspace))
 	if err != nil || linked.User.ID != pw.User.ID {
 		t.Fatalf("link: %+v, %v", linked, err)
 	}
@@ -155,7 +160,7 @@ func TestGoogleLogin(t *testing.T) {
 		t.Errorf("password login after linking: %v", err)
 	}
 	// A different Google account with that email can't take over the linked account.
-	if _, err := svc.GoogleLogin(ctx, g.token(t, "sub-other-"+run, pwEmail, nil)); !errors.Is(err, repository.ErrOtherGoogleAccount) {
+	if _, err := svc.GoogleLogin(ctx, g.token(t, "sub-other-"+run, pwEmail, workspace)); !errors.Is(err, repository.ErrOtherGoogleAccount) {
 		t.Errorf("other google account: err = %v, want ErrOtherGoogleAccount", err)
 	}
 
