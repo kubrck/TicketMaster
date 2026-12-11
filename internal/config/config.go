@@ -26,7 +26,7 @@ type Config struct {
 	Booking   BookingConfig
 	Queue     QueueConfig
 	WebSocket WebSocketConfig
-	Stripe    StripeConfig
+	Razorpay  RazorpayConfig
 }
 
 type ServerConfig struct {
@@ -174,18 +174,17 @@ func (w WebSocketConfig) IsOriginAllowed(origin string) bool {
 	return false
 }
 
-// StripeConfig holds Stripe payment gateway configuration.
-type StripeConfig struct {
-	SecretKey      string
-	PublishableKey string
-	WebhookSecret  string
-	WebhookURL     string
-	Currency       string
+// RazorpayConfig holds the Razorpay payment gateway's API keys (test keys start rzp_test_).
+type RazorpayConfig struct {
+	KeyID         string
+	KeySecret     string
+	WebhookSecret string
+	Currency      string
 }
 
-// IsConfigured returns true if Stripe is properly configured.
-func (s StripeConfig) IsConfigured() bool {
-	return s.SecretKey != ""
+// IsConfigured reports whether real payments are on; otherwise they are simulated.
+func (r RazorpayConfig) IsConfigured() bool {
+	return r.KeyID != "" && r.KeySecret != ""
 }
 
 func Load() (*Config, error) {
@@ -261,12 +260,11 @@ func Load() (*Config, error) {
 		WebSocket: WebSocketConfig{
 			AllowedOrigins: getEnvAsStringSlice("WEBSOCKET_ALLOWED_ORIGINS", []string{}),
 		},
-		Stripe: StripeConfig{
-			SecretKey:      getEnv("STRIPE_SECRET_KEY", ""),
-			PublishableKey: getEnv("STRIPE_PUBLISHABLE_KEY", ""),
-			WebhookSecret:  getEnv("STRIPE_WEBHOOK_SECRET", ""),
-			WebhookURL:     getEnv("STRIPE_WEBHOOK_URL", "http://localhost:8080/api/webhooks/stripe"),
-			Currency:       getEnv("STRIPE_CURRENCY", "usd"),
+		Razorpay: RazorpayConfig{
+			KeyID:         getEnv("RAZORPAY_KEY_ID", ""),
+			KeySecret:     getEnv("RAZORPAY_KEY_SECRET", ""),
+			WebhookSecret: getEnv("RAZORPAY_WEBHOOK_SECRET", ""),
+			Currency:      getEnv("RAZORPAY_CURRENCY", "INR"),
 		},
 	}
 

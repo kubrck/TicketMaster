@@ -8,7 +8,8 @@ import type {
   ReserveSeatRequest, 
   ReserveResponse, 
   JobStatus,
-  PurchaseRequest 
+  PurchaseRequest,
+  StartPaymentResponse,
 } from '@/types';
 
 /**
@@ -53,15 +54,28 @@ export async function getBooking(id: string): Promise<Booking> {
 }
 
 /**
- * Complete a purchase for a booking
+ * Start paying for a held seat: the Razorpay order to pay, or simulated=true when the server
+ * has no Razorpay keys (then purchaseBooking alone completes it).
  */
-export async function purchaseBooking(data: PurchaseRequest): Promise<Booking> {
-  // One key per booking: a retried or double-submitted purchase replays the first result
-  // instead of being processed twice (the server scopes keys to the logged-in user).
-  const response = await api.post<Booking>('/bookings/purchase', data, {
-    headers: { 'Idempotency-Key': `purchase-${data.booking_id}` },
-  });
+export async function startPayment(bookingId: string): Promise<StartPaymentResponse> {
+  const response = await api.post<StartPaymentResponse>(`/bookings/${bookingId}/payment`);
   return response.data;
+}
+
+/**
+ * Record the purchase of a booking (after Razorpay took the payment). With the Kafka queue on,
+ * the server answers 202 with a job, so this waits for the job before resolving.
+ * attemptKey: one per payment attempt, so a double submit replays the first response but a
+ * new attempt after a failure is processed afresh (the server scopes keys to the user).
+ */
+export async function purchaseBooking(data: PurchaseRequest, attemptKey: string): Promise<void> {
+  const response = await api.post<Booking | { job_id: string }>('/bookings/purchase', data, {
+    headers: { 'Idempotency-Key': attemptKey },
+  });
+  if (response.status === 202 && 'job_id' in response.data) {
+    const job = await waitForJobCompletion(response.data.job_id);
+    if (job.status !== 'completed') throw new Error(job.error || 'The purchase could not be completed.');
+  }
 }
 
 /**
@@ -84,7 +98,7 @@ export async function waitForJobCompletion(
   while (attempts < maxAttempts) {
     const status = await getJobStatus(jobId);
     
-    if (status.status === 'completed' || status.status === 'failed') {
+    if (status.status === 'completed' || status.status === 'failed' || status.status === 'dead_lettered') {
       return status;
     }
     

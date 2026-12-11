@@ -138,7 +138,7 @@ export type ReserveResponse = { job_id: string; message: string } | Booking;
 // JobStatus is what we get when checking async job status
 export interface JobStatus {
   job_id: string;
-  status: 'pending' | 'processing' | 'completed' | 'failed';
+  status: 'pending' | 'retrying' | 'completed' | 'failed' | 'dead_lettered';
   booking_id?: string;
   error?: string;
   created_at: string;
@@ -150,6 +150,11 @@ export interface PurchaseRequest {
   booking_id: string;
   payment_method: string;
 }
+
+// StartPaymentResponse: the Razorpay order to pay, or simulated when payments are off
+export type StartPaymentResponse =
+  | { simulated: true }
+  | { simulated?: false; order_id: string; key_id: string; status: string; amount: number; currency: string };
 
 // API Error response
 export interface ApiError {

@@ -7,7 +7,7 @@ import { Ticket } from '@/components/ui';
 import type { Event } from '@/types';
 import styles from './EventTicket.module.css';
 
-const price = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const price = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
 
 export function EventTicket({ event }: { event: Event }) {
   const time = new Date(event.event_date).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });

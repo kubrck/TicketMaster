@@ -92,7 +92,7 @@ func SetupRoutes(
 	authHandler := handlers.NewAuthHandler(authService)
 	venueHandler := handlers.NewVenueHandler(venueService)
 	eventHandler := handlers.NewEventHandler(eventService)
-	bookingHandler := handlers.NewBookingHandler(bookingService, bookingQueue)
+	bookingHandler := handlers.NewBookingHandler(bookingService, bookingQueue, cfg.Razorpay)
 	wsHandler := handlers.NewWebSocketHandler(hub)
 
 	authMiddleware := middleware.NewAuthMiddleware(cfg)
@@ -122,6 +122,9 @@ func SetupRoutes(
 		api.GET("/events", rateLimiter.SimpleRateLimit(), eventHandler.ListEvents)
 		api.GET("/events/:id", rateLimiter.SimpleRateLimit(), eventHandler.GetEvent)
 		api.GET("/events/:id/seats", rateLimiter.SimpleRateLimit(), eventHandler.GetEventSeats)
+
+		// Called by Razorpay, not a user: authenticated by its signature instead of a token.
+		api.POST("/webhooks/razorpay", bookingHandler.RazorpayWebhook)
 
 		protected := api.Group("")
 		protected.Use(authMiddleware.RequireAuth())
@@ -157,6 +160,7 @@ func SetupRoutes(
 		bookings.POST("/purchase", idempotencyMiddleware.IdempotencyKey(), bookingHandler.PurchaseBooking)
 		bookings.GET("/my-bookings", bookingHandler.GetMyBookings)
 		bookings.GET("/job/:job_id", bookingHandler.GetJobStatus)
+		bookings.POST("/:id/payment", bookingHandler.StartPayment)
 		bookings.GET("/:id", bookingHandler.GetBooking)
 		bookings.DELETE("/:id", bookingHandler.CancelBooking)
 

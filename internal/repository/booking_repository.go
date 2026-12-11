@@ -13,12 +13,11 @@ import (
 )
 
 var (
-	ErrBookingNotFound     = errors.New("booking not found")
-	ErrNoAvailableSeats    = errors.New("no available seats")
-	ErrBookingNotReserved  = errors.New("booking is not reserved")
-	ErrBookingNotPurchased = errors.New("booking is not purchased")
-	ErrBookingExpired      = errors.New("booking has expired")
-	ErrTicketLimitReached  = fmt.Errorf("ticket limit reached: at most %d tickets per event", MaxTicketsPerUser)
+	ErrBookingNotFound    = errors.New("booking not found")
+	ErrNoAvailableSeats   = errors.New("no available seats")
+	ErrBookingNotReserved = errors.New("booking is not reserved")
+	ErrBookingExpired     = errors.New("booking has expired")
+	ErrTicketLimitReached = fmt.Errorf("ticket limit reached: at most %d tickets per event", MaxTicketsPerUser)
 )
 
 // MaxTicketsPerUser caps the seats one account can hold or buy for an event, so one account
@@ -200,7 +199,7 @@ func (r *BookingRepository) FindByID(id uuid.UUID) (*models.Booking, error) {
 	return booking, nil
 }
 
-// SetPaymentIntentID persists the Stripe PaymentIntent ID before charging.
+// SetPaymentIntentID stores the booking's payment reference (the Razorpay order ID) once.
 func (r *BookingRepository) SetPaymentIntentID(id uuid.UUID, paymentIntentID string) (*models.Booking, error) {
 	result, err := database.DB.Exec(`
 		UPDATE bookings
@@ -363,8 +362,11 @@ func (r *BookingRepository) CompletePurchase(id uuid.UUID) (*models.Booking, err
 	return booking, nil
 }
 
-// RevertFailedPurchase undoes a committed purchase when payment fails afterward.
-func (r *BookingRepository) RevertFailedPurchase(id uuid.UUID) (*models.Booking, error) {
+// CompletePaidPurchase records a purchase whose payment has already succeeded. Unlike
+// CompletePurchase it ignores the hold's expiry: money has been taken, so a booking that still
+// holds its seat keeps it, and a released one gets its seat back if nobody else took it.
+// ErrSeatNotAvailable means the seat is gone and the payment must be refunded.
+func (r *BookingRepository) CompletePaidPurchase(id uuid.UUID) (*models.Booking, error) {
 	tx, err := database.DB.Begin()
 	if err != nil {
 		return nil, err
@@ -375,41 +377,45 @@ func (r *BookingRepository) RevertFailedPurchase(id uuid.UUID) (*models.Booking,
 	if err != nil {
 		return nil, err
 	}
-	if booking.Status != models.BookingStatusPurchased {
-		return nil, ErrBookingNotPurchased
+	switch booking.Status {
+	case models.BookingStatusPurchased:
+		return booking, tx.Commit()
+	case models.BookingStatusReserved:
+		// The seat is still held for this booking: release and status change happen together.
+	case models.BookingStatusExpired, models.BookingStatusCancelled:
+		seat, err := lockSeatByIDForUpdateTx(tx, booking.SeatID)
+		if err != nil {
+			return nil, err
+		}
+		if seat.Status != models.SeatStatusAvailable {
+			return nil, ErrSeatNotAvailable
+		}
+	default:
+		return nil, ErrBookingNotReserved
 	}
 
-	result, err := tx.Exec(`
+	var purchasedAt time.Time
+	if err := tx.QueryRow(`
 		UPDATE bookings
-		SET status = $1, purchased_at = NULL, payment_intent_id = NULL, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2 AND status = $3
-	`, models.BookingStatusCancelled, id, models.BookingStatusPurchased)
-	if err != nil {
+		SET status = $1, purchased_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $2
+		RETURNING purchased_at, updated_at
+	`, models.BookingStatusPurchased, id).Scan(&purchasedAt, &booking.UpdatedAt); err != nil {
 		return nil, err
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if rowsAffected == 0 {
-		return nil, ErrBookingNotPurchased
-	}
-
 	if _, err := tx.Exec(`
 		UPDATE seats
 		SET status = $1, reserved_at = NULL, reserved_until = NULL
-		WHERE id = $2 AND status = $3
-	`, models.SeatStatusAvailable, booking.SeatID, models.SeatStatusSold); err != nil {
+		WHERE id = $2
+	`, models.SeatStatusSold, booking.SeatID); err != nil {
 		return nil, err
 	}
-
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 
-	booking.Status = models.BookingStatusCancelled
-	booking.PurchasedAt = nil
-	booking.PaymentIntentID = nil
+	booking.Status = models.BookingStatusPurchased
+	booking.PurchasedAt = &purchasedAt
 	return booking, nil
 }
 

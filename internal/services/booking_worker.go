@@ -63,7 +63,7 @@ func (w *BookingWorker) processBookingJob(ctx context.Context, job *queue.Bookin
 		// A definite "no" (seat taken, limit reached) fails the job now; retrying can't change
 		// the answer and would fill the dead-letter queue with normal outcomes. Returning nil
 		// once the failure is recorded lets the consumer count the message as handled.
-		if isPermanentBookingError(err) {
+		if IsPermanentBookingError(err) {
 			return w.queue.FailJob(ctx, job.ID, err.Error())
 		}
 		return w.queue.HandleBookingJobFailure(ctx, job, err.Error())
@@ -119,7 +119,7 @@ func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.Purc
 
 	booking, err := w.bookingService.PurchaseBooking(ctx, job.UserID, job.BookingID)
 	if err != nil {
-		if isPermanentBookingError(err) {
+		if IsPermanentBookingError(err) {
 			return w.queue.FailJob(ctx, job.ID, err.Error())
 		}
 		return w.queue.HandlePurchaseJobFailure(ctx, job, err.Error())
@@ -135,12 +135,13 @@ func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.Purc
 	return nil
 }
 
-// isPermanentBookingError reports whether retrying could never succeed. Lock contention
+// IsPermanentBookingError reports whether retrying could never succeed. Lock contention
 // (ErrSeatBeingBooked) and database errors are temporary, so they are retried.
-func isPermanentBookingError(err error) bool {
+func IsPermanentBookingError(err error) bool {
 	for _, permanent := range []error{
 		ErrSeatNotAvailable, ErrNoAvailableSeats, ErrTicketLimit, repository.ErrEventNotFound,
 		ErrBookingNotFound, ErrUnauthorized, ErrNotReserved, ErrBookingExpired,
+		ErrPaymentIntentMissing, ErrPaymentNotCompleted, ErrPaidAfterExpiry,
 	} {
 		if errors.Is(err, permanent) {
 			return true

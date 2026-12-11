@@ -1,232 +1,225 @@
 package services
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"time"
 
 	"event-ticketing-system/internal/config"
 	"event-ticketing-system/internal/models"
-
-	"github.com/google/uuid"
-	"github.com/stripe/stripe-go/v76"
-	"github.com/stripe/stripe-go/v76/paymentintent"
-	"github.com/stripe/stripe-go/v76/refund"
 )
 
 // Sentinel errors for payment operations.
 var (
-	ErrPaymentFailed       = errors.New("payment processing failed")
-	ErrPaymentDeclined     = errors.New("payment was declined")
-	ErrRefundFailed        = errors.New("refund processing failed")
-	ErrStripeNotConfigured = errors.New("stripe is not configured")
-	ErrPaymentIntentMissing = errors.New("payment intent is not prepared")
+	ErrPaymentFailed        = errors.New("payment processing failed")
+	ErrRefundFailed         = errors.New("refund processing failed")
+	ErrPaymentIntentMissing = errors.New("payment has not been started for this booking")
+	ErrPaymentNotCompleted  = errors.New("payment has not been completed")
+	// ErrPaidAfterExpiry: the payment went through after the hold ran out and the seat went
+	// to someone else, so it was refunded.
+	ErrPaidAfterExpiry = errors.New("the seat hold expired before payment completed; the payment was refunded")
 )
 
-// PaymentResult contains the result of a payment operation.
+// Payment statuses, independent of the provider's own vocabulary.
+const (
+	PaymentSucceeded = "succeeded"
+	PaymentPending   = "pending"
+)
+
+// PaymentResult describes a booking's payment. PaymentID is the Razorpay order ID, which the
+// browser's checkout pays; it is stored in the booking's payment_intent_id column.
 type PaymentResult struct {
-	PaymentID    string  `json:"payment_id"`
-	Status       string  `json:"status"`
-	Amount       float64 `json:"amount"`
-	Currency     string  `json:"currency"`
-	ClientSecret string  `json:"client_secret,omitempty"`
+	PaymentID string `json:"payment_id"`
+	Status    string `json:"status"`
+	Amount    int64  `json:"amount"` // in the currency's smallest unit (paise)
+	Currency  string `json:"currency"`
 }
 
-// PaymentService handles payment processing via Stripe.
+// PaymentService talks to Razorpay. The browser pays an order in Razorpay's checkout; the
+// server only creates orders, checks whether they were paid, and refunds. Without API keys
+// every payment is simulated as successful.
 type PaymentService struct {
-	config    *config.Config
-	isEnabled bool
+	config  config.RazorpayConfig
+	baseURL string
+	client  *http.Client
 }
 
 // NewPaymentService creates a new PaymentService instance.
 func NewPaymentService(cfg *config.Config) *PaymentService {
-	ps := &PaymentService{
-		config:    cfg,
-		isEnabled: false,
+	return &PaymentService{
+		config:  cfg.Razorpay,
+		baseURL: "https://api.razorpay.com/v1",
+		client:  &http.Client{Timeout: 10 * time.Second},
 	}
-
-	if cfg.Stripe.SecretKey != "" {
-		stripe.Key = cfg.Stripe.SecretKey
-		ps.isEnabled = true
-	}
-
-	return ps
 }
 
-// IsEnabled returns whether Stripe payment processing is configured.
+// IsEnabled returns whether real payments are configured.
 func (s *PaymentService) IsEnabled() bool {
-	return s.isEnabled
+	return s != nil && s.config.IsConfigured()
 }
 
-// CreatePaymentIntent creates a Stripe PaymentIntent for the booking.
-// This is used for client-side payment confirmation (recommended approach).
-func (s *PaymentService) CreatePaymentIntent(ctx context.Context, booking *models.Booking, userEmail string) (*PaymentResult, error) {
-	if !s.isEnabled {
-		return s.simulatePayment(booking)
-	}
-
-	params := s.newPaymentIntentParams(booking)
-	if userEmail != "" {
-		params.ReceiptEmail = stripe.String(userEmail)
-	}
-	params.SetIdempotencyKey(bookingPaymentIdempotencyKey(booking.ID))
-
-	pi, err := paymentintent.New(params)
-	if err != nil {
-		return nil, fmt.Errorf("create payment intent: %w", err)
-	}
-
-	return &PaymentResult{
-		PaymentID:    pi.ID,
-		Status:       string(pi.Status),
-		Amount:       booking.TotalAmount,
-		Currency:     s.config.Stripe.Currency,
-		ClientSecret: pi.ClientSecret,
-	}, nil
-}
-
-// PreparePaymentIntent creates an unconfirmed PaymentIntent to persist before charging.
+// PreparePaymentIntent creates the Razorpay order for a booking. Razorpay has no idempotency
+// keys, so a retry may create a second order; only the first one stored is ever shown to the
+// customer (SetPaymentIntentID keeps an existing ID), and an unpaid order costs nothing.
 func (s *PaymentService) PreparePaymentIntent(ctx context.Context, booking *models.Booking) (*PaymentResult, error) {
-	if !s.isEnabled {
-		return s.simulatePayment(booking)
+	if !s.IsEnabled() {
+		return &PaymentResult{PaymentID: fmt.Sprintf("sim_%s", booking.ID), Status: PaymentSucceeded, Amount: toCents(booking.TotalAmount), Currency: "INR"}, nil
 	}
-
-	params := s.newPaymentIntentParams(booking)
-	params.SetIdempotencyKey(bookingPaymentIdempotencyKey(booking.ID))
-
-	pi, err := paymentintent.New(params)
+	var order razorpayOrder
+	err := s.call(ctx, http.MethodPost, "/orders", map[string]interface{}{
+		"amount":   toCents(booking.TotalAmount),
+		"currency": s.config.Currency,
+		"receipt":  booking.ID.String(),
+		"notes": map[string]string{
+			"booking_id": booking.ID.String(),
+			"user_id":    booking.UserID.String(),
+			"event_id":   booking.EventID.String(),
+			"seat_id":    booking.SeatID.String(),
+		},
+	}, &order)
 	if err != nil {
-		return nil, mapStripePaymentError(err)
+		return nil, fmt.Errorf("%w: create order: %v", ErrPaymentFailed, err)
 	}
-
-	return &PaymentResult{
-		PaymentID:    pi.ID,
-		Status:       string(pi.Status),
-		Amount:       booking.TotalAmount,
-		Currency:     s.config.Stripe.Currency,
-		ClientSecret: pi.ClientSecret,
-	}, nil
+	return order.result(), nil
 }
 
-// ConfirmBookingPayment confirms a stored PaymentIntent, reusing it on purchase retries.
-func (s *PaymentService) ConfirmBookingPayment(ctx context.Context, paymentIntentID string) (*PaymentResult, error) {
-	if paymentIntentID == "" {
-		return nil, ErrPaymentIntentMissing
+// GetPayment reports whether the order has been paid. A payment that was only authorized
+// (accounts set to capture manually) is captured here, so authorized money is never left
+// hanging.
+func (s *PaymentService) GetPayment(ctx context.Context, orderID string) (*PaymentResult, error) {
+	if !s.IsEnabled() {
+		return &PaymentResult{PaymentID: orderID, Status: PaymentSucceeded}, nil
 	}
-
-	if !s.isEnabled {
-		return &PaymentResult{
-			PaymentID: paymentIntentID,
-			Status:    "succeeded",
-			Currency:  "usd",
-		}, nil
+	var order razorpayOrder
+	if err := s.call(ctx, http.MethodGet, "/orders/"+orderID, nil, &order); err != nil {
+		return nil, fmt.Errorf("%w: get order: %v", ErrPaymentFailed, err)
 	}
-
-	pi, err := paymentintent.Get(paymentIntentID, nil)
-	if err != nil {
-		return nil, fmt.Errorf("get payment intent: %w", err)
+	if order.Status == "paid" {
+		return order.result(), nil
 	}
-
-	if pi.Status == stripe.PaymentIntentStatusSucceeded {
-		return paymentResultFromIntent(pi), nil
+	if order.Status == "attempted" {
+		payments, err := s.orderPayments(ctx, orderID)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range payments {
+			if p.Status == "authorized" {
+				if err := s.call(ctx, http.MethodPost, "/payments/"+p.ID+"/capture",
+					map[string]interface{}{"amount": p.Amount, "currency": p.Currency}, nil); err != nil {
+					return nil, fmt.Errorf("%w: capture payment: %v", ErrPaymentFailed, err)
+				}
+				order.Status = "paid"
+			}
+		}
 	}
-
-	confirmParams := &stripe.PaymentIntentConfirmParams{
-		PaymentMethod: stripe.String("pm_card_visa"),
-		ReturnURL:     stripe.String(s.config.Stripe.WebhookURL),
-	}
-
-	pi, err = paymentintent.Confirm(paymentIntentID, confirmParams)
-	if err != nil {
-		return nil, mapStripePaymentError(err)
-	}
-
-	if pi.Status != stripe.PaymentIntentStatusSucceeded {
-		return nil, fmt.Errorf("%w: payment status is %s", ErrPaymentFailed, pi.Status)
-	}
-
-	return paymentResultFromIntent(pi), nil
+	return order.result(), nil
 }
 
-// ProcessPayment confirms the booking's stored PaymentIntent.
-func (s *PaymentService) ProcessPayment(ctx context.Context, booking *models.Booking) (*PaymentResult, error) {
-	if booking.PaymentIntentID == nil || *booking.PaymentIntentID == "" {
-		return nil, ErrPaymentIntentMissing
-	}
-
-	return s.ConfirmBookingPayment(ctx, *booking.PaymentIntentID)
-}
-
-// ConfirmPayment confirms a PaymentIntent after client-side authentication.
-func (s *PaymentService) ConfirmPayment(ctx context.Context, paymentIntentID string) (*PaymentResult, error) {
-	return s.ConfirmBookingPayment(ctx, paymentIntentID)
-}
-
-// RefundPayment processes a refund for a payment.
-func (s *PaymentService) RefundPayment(ctx context.Context, paymentIntentID string, amount float64) error {
-	if !s.isEnabled {
+// RefundPayment refunds every captured payment of the order in full. Safe to repeat: payments
+// already refunded are skipped, so a retried webhook refunds once.
+func (s *PaymentService) RefundPayment(ctx context.Context, orderID string) error {
+	if !s.IsEnabled() {
 		return nil
 	}
-
-	params := &stripe.RefundParams{
-		PaymentIntent: stripe.String(paymentIntentID),
-	}
-
-	if amount > 0 {
-		params.Amount = stripe.Int64(int64(amount * 100))
-	}
-
-	_, err := refund.New(params)
+	payments, err := s.orderPayments(ctx, orderID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrRefundFailed, err)
 	}
-
+	for _, p := range payments {
+		if p.Status != "captured" || p.AmountRefunded >= p.Amount {
+			continue // authorized-only payments are voided by Razorpay without a refund
+		}
+		if err := s.call(ctx, http.MethodPost, "/payments/"+p.ID+"/refund", map[string]interface{}{}, nil); err != nil {
+			return fmt.Errorf("%w: %v", ErrRefundFailed, err)
+		}
+	}
 	return nil
 }
 
-func (s *PaymentService) newPaymentIntentParams(booking *models.Booking) *stripe.PaymentIntentParams {
-	amountInCents := int64(booking.TotalAmount * 100)
+type razorpayOrder struct {
+	ID       string `json:"id"`
+	Status   string `json:"status"` // created, attempted, paid
+	Amount   int64  `json:"amount"`
+	Currency string `json:"currency"`
+}
 
-	return &stripe.PaymentIntentParams{
-		Amount:   stripe.Int64(amountInCents),
-		Currency: stripe.String(s.config.Stripe.Currency),
-		Metadata: map[string]string{
-			"booking_id": booking.ID.String(),
-			"event_id":   booking.EventID.String(),
-			"user_id":    booking.UserID.String(),
-			"seat_id":    booking.SeatID.String(),
-		},
-		Description: stripe.String(fmt.Sprintf("Event ticket booking: %s", booking.ID.String())),
+func (o razorpayOrder) result() *PaymentResult {
+	status := PaymentPending
+	if o.Status == "paid" {
+		status = PaymentSucceeded
 	}
+	return &PaymentResult{PaymentID: o.ID, Status: status, Amount: o.Amount, Currency: o.Currency}
 }
 
-func bookingPaymentIdempotencyKey(bookingID uuid.UUID) string {
-	return fmt.Sprintf("booking_%s", bookingID.String())
+type razorpayPayment struct {
+	ID             string `json:"id"`
+	Status         string `json:"status"` // created, authorized, captured, refunded, failed
+	Amount         int64  `json:"amount"`
+	AmountRefunded int64  `json:"amount_refunded"`
+	Currency       string `json:"currency"`
 }
 
-func paymentResultFromIntent(pi *stripe.PaymentIntent) *PaymentResult {
-	return &PaymentResult{
-		PaymentID: pi.ID,
-		Status:    string(pi.Status),
-		Amount:    float64(pi.Amount) / 100,
-		Currency:  string(pi.Currency),
+func (s *PaymentService) orderPayments(ctx context.Context, orderID string) ([]razorpayPayment, error) {
+	var list struct {
+		Items []razorpayPayment `json:"items"`
 	}
-}
-
-func mapStripePaymentError(err error) error {
-	stripeErr, ok := err.(*stripe.Error)
-	if ok && stripeErr.Code == stripe.ErrorCodeCardDeclined {
-		return ErrPaymentDeclined
+	if err := s.call(ctx, http.MethodGet, "/orders/"+orderID+"/payments", nil, &list); err != nil {
+		return nil, fmt.Errorf("list order payments: %w", err)
 	}
-	return fmt.Errorf("%w: %v", ErrPaymentFailed, err)
+	return list.Items, nil
 }
 
-// simulatePayment returns a simulated successful payment when Stripe is not configured.
-func (s *PaymentService) simulatePayment(booking *models.Booking) (*PaymentResult, error) {
-	return &PaymentResult{
-		PaymentID: fmt.Sprintf("sim_%s", booking.ID.String()),
-		Status:    "succeeded",
-		Amount:    booking.TotalAmount,
-		Currency:  "usd",
-	}, nil
+// call sends one authenticated request to the Razorpay API and decodes the JSON reply.
+func (s *PaymentService) call(ctx context.Context, method, path string, body, out interface{}) error {
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, s.baseURL+path, reader)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(s.config.KeyID, s.config.KeySecret)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		var apiErr struct {
+			Error struct {
+				Code        string `json:"code"`
+				Description string `json:"description"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(data, &apiErr)
+		return fmt.Errorf("razorpay %s %s: %d %s: %s", method, path, resp.StatusCode, apiErr.Error.Code, apiErr.Error.Description)
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(data, out)
+}
+
+// toCents converts to the smallest currency unit, rounding instead of truncating:
+// int64(19.99*100) is 1998.
+func toCents(amount float64) int64 {
+	return int64(math.Round(amount * 100))
 }

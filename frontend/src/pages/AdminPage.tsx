@@ -138,7 +138,7 @@ export function AdminPage() {
               <Input label="Description" name="description" placeholder="Optional" />
               <Input label="Date and time" name="event_date" type="datetime-local" required />
               <div className={styles.row}>
-                <Input label="Ticket price ($)" name="ticket_price" type="number" min={0} step="0.01" placeholder="49.99" required />
+                <Input label="Ticket price (₹)" name="ticket_price" type="number" min={0} step="0.01" placeholder="499" required />
                 <Input
                   label="Seats"
                   name="total_seats"

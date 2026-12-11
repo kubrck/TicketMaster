@@ -5,7 +5,8 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getMyBookings, cancelBooking, purchaseBooking } from '@/services/bookings';
+import { getMyBookings, cancelBooking, purchaseBooking, startPayment } from '@/services/bookings';
+import { payOrder } from '@/services/razorpay';
 import { useAuth } from '@/context/AuthContext';
 import { Button, Ticket } from '@/components/ui';
 import type { Booking, BookingStatusType } from '@/types';
@@ -14,7 +15,7 @@ import styles from './MyBookingsPage.module.css';
 export function MyBookingsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
 
   const { data: bookings, isLoading, error } = useQuery({
     queryKey: ['myBookings'],
@@ -29,11 +30,32 @@ export function MyBookingsPage() {
     },
   });
 
-  const purchaseMutation = useMutation({
-    mutationFn: (bookingId: string) => 
-      purchaseBooking({ booking_id: bookingId, payment_method: 'card' }),
-    onSuccess: () => {
+  const recordPurchase = async (bookingId: string, attemptKey: string) => {
+    try {
+      await purchaseBooking({ booking_id: bookingId, payment_method: 'card' }, attemptKey);
+    } finally {
       queryClient.invalidateQueries({ queryKey: ['myBookings'] });
+    }
+  };
+
+  // Pay: open Razorpay's checkout, then record the purchase. Skips the checkout when payments
+  // are simulated, or when this order was already paid (the browser closed before recording).
+  const purchaseMutation = useMutation({
+    mutationFn: async (booking: Booking) => {
+      const attemptKey = `purchase-${booking.id}-${crypto.randomUUID()}`;
+      const payment = await startPayment(booking.id);
+      if (!payment.simulated && payment.status !== 'succeeded') {
+        await payOrder({
+          keyId: payment.key_id,
+          orderId: payment.order_id,
+          amount: payment.amount,
+          currency: payment.currency,
+          description: `${booking.event_title || 'Event'} · seat ${booking.seat_number || ''}`.trim(),
+          email: user?.email,
+          name: user?.full_name,
+        });
+      }
+      await recordPurchase(booking.id, attemptKey);
     },
   });
 
@@ -59,7 +81,7 @@ export function MyBookingsPage() {
   }
 
   const formatPrice = (price: number): string =>
-    new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(price);
+    new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(price);
 
   const formatTime = (dateString: string): string =>
     new Date(dateString).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
@@ -108,10 +130,10 @@ export function MyBookingsPage() {
 
   const renderBooking = (booking: Booking) => {
     const isPast = booking.status === 'cancelled' || booking.status === 'expired';
-    const purchasing = purchaseMutation.isPending && purchaseMutation.variables === booking.id;
+    const purchasing = purchaseMutation.isPending && purchaseMutation.variables?.id === booking.id;
     const cancelling = cancelMutation.isPending && cancelMutation.variables === booking.id;
     const failed =
-      (purchaseMutation.isError && purchaseMutation.variables === booking.id && purchaseMutation.error) ||
+      (purchaseMutation.isError && purchaseMutation.variables?.id === booking.id && purchaseMutation.error) ||
       (cancelMutation.isError && cancelMutation.variables === booking.id && cancelMutation.error);
 
     return (
@@ -144,7 +166,7 @@ export function MyBookingsPage() {
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => purchaseMutation.mutate(booking.id)}
+                onClick={() => purchaseMutation.mutate(booking)}
                 isLoading={purchasing}
                 disabled={cancelling}
               >

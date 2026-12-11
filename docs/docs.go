@@ -306,7 +306,7 @@ const docTemplate = `{
         "/bookings/purchase": {
             "post": {
                 "security": [{"BearerAuth": []}],
-                "description": "Completes the purchase of a reserved booking via Stripe",
+                "description": "Records the purchase of a reserved booking once its Razorpay order is paid (simulated without Razorpay keys)",
                 "consumes": ["application/json"],
                 "produces": ["application/json"],
                 "tags": ["bookings"],

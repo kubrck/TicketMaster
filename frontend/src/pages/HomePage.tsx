@@ -9,7 +9,7 @@ import { EventTicket } from '@/components/EventTicket';
 import type { Event } from '@/types';
 import styles from './HomePage.module.css';
 
-const price = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const price = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
 
 const STEPS = [
   { n: '01', title: 'Pick a seat', text: 'Choose it on the live seat map. You see what is free right now.' },

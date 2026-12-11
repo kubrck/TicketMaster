@@ -21,8 +21,8 @@ func TestIsPermanentBookingError(t *testing.T) {
 		{errors.New("connection reset by peer"), false}, // database hiccup: worth retrying
 	}
 	for _, c := range cases {
-		if got := isPermanentBookingError(c.err); got != c.want {
-			t.Errorf("isPermanentBookingError(%v) = %v, want %v", c.err, got, c.want)
+		if got := IsPermanentBookingError(c.err); got != c.want {
+			t.Errorf("IsPermanentBookingError(%v) = %v, want %v", c.err, got, c.want)
 		}
 	}
 }

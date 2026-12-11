@@ -19,6 +19,22 @@ check() { if [ "$2" = "$3" ]; then echo "  PASS  $1"; else echo "  FAIL  $1 (exp
 req() { curl -s -o /tmp/smoke_body -w '%{http_code}' -H 'Content-Type: application/json' "$@"; }
 login() { req -X POST "$BASE/api/v1/auth/login" -d "{\"email\":\"$1\",\"password\":\"$PASS\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
 # Sign-up returns a token, so new users skip a separate login: the API allows 20 auth calls per IP per minute
+# With Kafka on, reserve/purchase answer 202 with a job_id: wait for the job. Prints ok when the
+# booking went through, and leaves its booking ID in /tmp/smoke_booking. Args: http code, token, body file.
+settle() {
+  if [ "$1" = 202 ]; then
+    local job; job=$(jq -r .job_id "$3")
+    for _ in $(seq 1 30); do
+      curl -s -o /tmp/smoke_job -H "Authorization: Bearer $2" "$BASE/api/v1/bookings/job/$job"
+      case $(jq -r .status /tmp/smoke_job) in
+        completed) jq -r .booking_id /tmp/smoke_job > /tmp/smoke_booking; echo ok; return ;;
+        failed|dead_lettered) echo failed; return ;;
+      esac
+      sleep 1
+    done; echo timeout
+  elif [[ $1 == 20[01] ]]; then jq -r '.id // .booking.id // .booking_id' "$3" > /tmp/smoke_booking; echo ok
+  else echo "http $1"; fi
+}
 signup() { req -X POST "$BASE/api/v1/auth/register" -d "{\"email\":\"$1\",\"password\":\"$PASS\",\"full_name\":\"$2\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
 
 echo "Target: $BASE"
@@ -48,22 +64,27 @@ check "weak password refused" "$(req -X POST "$BASE/api/v1/auth/register" -d "{\
 # 10 users race for the same seat: exactly one must win
 for i in $(seq 1 10); do RACER[$i]=$(signup "$RUN-race$i@example.com" "Racer $i"); done
 for i in $(seq 1 10); do
-  curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer ${RACER[$i]}" -H 'Content-Type: application/json' \
-    -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT\"}" &
-done > /tmp/smoke_race; wait
-check "concurrent reserve: exactly 1 winner of 10" "$(grep -cE '^20[01]$' /tmp/smoke_race)" 1
+  curl -s -o /tmp/smoke_race_$i -w '%{http_code}' -H "Authorization: Bearer ${RACER[$i]}" -H 'Content-Type: application/json' \
+    -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT\"}" > /tmp/smoke_race_code_$i &
+done; wait
+echo "  INFO  booking mode: $(grep -qx 202 /tmp/smoke_race_code_* && echo 'async via Kafka (202)' || echo 'synchronous (201)')"
+wins=0; for i in $(seq 1 10); do
+  [ "$(settle "$(cat /tmp/smoke_race_code_$i)" "${RACER[$i]}" /tmp/smoke_race_$i)" = ok ] && wins=$((wins+1))
+done
+check "concurrent reserve: exactly 1 winner of 10" "$wins" 1
 
 SEAT2=$(req "$BASE/api/v1/events/$EVENT/seats" >/dev/null; jq -r '[(.seats // .)[] | select(.status=="available")][0].seat_number' /tmp/smoke_body)
 code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT2\"}")
-check "user1 reserves $SEAT2" "$([[ $code == 20[01] ]] && echo ok)" ok
-BOOKING=$(jq -r '.id // .booking.id // .booking_id' /tmp/smoke_body)
+check "user1 reserves $SEAT2" "$(settle "$code" "$T1" /tmp/smoke_body)" ok
+BOOKING=$(cat /tmp/smoke_booking)
 code=$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT2\"}")
-check "user2 blocked from same seat" "$([[ $code == 4* ]] && echo ok)" ok
+check "user2 blocked from same seat" "$([ "$(settle "$code" "$T2" /tmp/smoke_body)" != ok ] && echo ok)" ok
 
 KEY="smoke-$RANDOM-$RANDOM"
-check "purchase" "$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")" 200
+pcode=$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
 first=$(cat /tmp/smoke_body)
-check "retried purchase (same key) replays" "$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")" 200
+check "purchase" "$([ "$pcode" = 200 ] && echo ok || settle "$pcode" "$T1" /tmp/smoke_body)" ok
+check "retried purchase (same key) replays" "$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")" "$pcode"
 check "replay returns identical response" "$([ "$first" = "$(cat /tmp/smoke_body)" ] && echo same)" same
 check "my-bookings" "$(req -H "Authorization: Bearer $T1" "$BASE/api/v1/bookings/my-bookings")" 200
 check "booking is purchased" "$(jq -r '[.[] | select(.id=="'"$BOOKING"'")][0].status' /tmp/smoke_body)" purchased

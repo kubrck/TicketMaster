@@ -2,11 +2,17 @@ package handlers
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"time"
 
+	"event-ticketing-system/internal/config"
 	"event-ticketing-system/internal/middleware"
 	"event-ticketing-system/internal/models"
 	"event-ticketing-system/internal/queue"
@@ -23,13 +29,15 @@ const enqueueTimeout = 3 * time.Second
 type BookingHandler struct {
 	bookingService *services.BookingService
 	queue          *queue.Queue
+	razorpay       config.RazorpayConfig
 }
 
 // NewBookingHandler creates a new BookingHandler instance.
-func NewBookingHandler(bookingService *services.BookingService, q *queue.Queue) *BookingHandler {
+func NewBookingHandler(bookingService *services.BookingService, q *queue.Queue, razorpay config.RazorpayConfig) *BookingHandler {
 	return &BookingHandler{
 		bookingService: bookingService,
 		queue:          q,
+		razorpay:       razorpay,
 	}
 }
 
@@ -117,7 +125,7 @@ func (h *BookingHandler) handleReservationError(c *gin.Context, err error) {
 
 // PurchaseBooking godoc
 // @Summary      Purchase a booking
-// @Description  Completes the purchase of a reserved booking. Processes payment via Stripe.
+// @Description  Records the purchase of a reserved booking once its Razorpay order is paid (simulated without Razorpay keys)
 // @Tags         bookings
 // @Accept       json
 // @Produce      json
@@ -184,9 +192,127 @@ func (h *BookingHandler) handlePurchaseError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "booking not found"})
 	case errors.Is(err, services.ErrUnauthorized):
 		c.JSON(http.StatusForbidden, gin.H{"error": "unauthorized"})
+	case errors.Is(err, services.ErrPaymentNotCompleted):
+		c.JSON(http.StatusPaymentRequired, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrPaymentIntentMissing):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrPaidAfterExpiry),
+		errors.Is(err, services.ErrSeatNotAvailable):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrPaymentFailed):
+		c.JSON(http.StatusBadGateway, gin.H{"error": "the payment provider could not be reached, try again"})
 	default:
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "purchase failed"})
 	}
+}
+
+// StartPayment godoc
+// @Summary      Start paying for a held seat
+// @Description  Returns the Razorpay order the browser's checkout pays, and extends the hold. Without Razorpay configured it returns simulated=true and the client calls /bookings/purchase directly.
+// @Tags         bookings
+// @Produce      json
+// @Security     BearerAuth
+// @Param        id path string true "Booking ID"
+// @Success      200 {object} map[string]interface{}
+// @Failure      400 {object} map[string]string
+// @Failure      404 {object} map[string]string
+// @Router       /bookings/{id}/payment [post]
+func (h *BookingHandler) StartPayment(c *gin.Context) {
+	bookingID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid booking ID"})
+		return
+	}
+	userID, err := middleware.GetUserID(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	payment, err := h.bookingService.StartPayment(c.Request.Context(), userID, bookingID)
+	if err != nil {
+		h.handlePurchaseError(c, err)
+		return
+	}
+	if !h.razorpay.IsConfigured() {
+		c.JSON(http.StatusOK, gin.H{"simulated": true})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"order_id": payment.PaymentID,
+		"key_id":   h.razorpay.KeyID, // public: Razorpay's checkout needs it in the browser
+		"amount":   payment.Amount,
+		"currency": payment.Currency,
+		"status":   payment.Status,
+	})
+}
+
+// RazorpayWebhook records orders Razorpay reports as paid, for when the browser closed before
+// telling us. Razorpay retries anything but a 2xx, so only temporary failures get a 500.
+func (h *BookingHandler) RazorpayWebhook(c *gin.Context) {
+	if h.razorpay.WebhookSecret == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "razorpay webhooks are not configured"})
+		return
+	}
+	payload, err := io.ReadAll(c.Request.Body) // capped at 1 MB by the router
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unreadable body"})
+		return
+	}
+	if !validRazorpaySignature(payload, c.GetHeader("X-Razorpay-Signature"), h.razorpay.WebhookSecret) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid signature"})
+		return
+	}
+
+	var event struct {
+		Event   string `json:"event"`
+		Payload struct {
+			Order struct {
+				Entity struct {
+					ID    string          `json:"id"`
+					Notes json.RawMessage `json:"notes"` // an object, or [] when empty
+				} `json:"entity"`
+			} `json:"order"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(payload, &event); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event"})
+		return
+	}
+	if event.Event != "order.paid" {
+		c.Status(http.StatusOK)
+		return
+	}
+	var notes map[string]string
+	_ = json.Unmarshal(event.Payload.Order.Entity.Notes, &notes)
+	bookingID, bookingErr := uuid.Parse(notes["booking_id"])
+	userID, userErr := uuid.Parse(notes["user_id"])
+	if bookingErr != nil || userErr != nil {
+		c.Status(http.StatusOK) // not a booking order
+		return
+	}
+
+	if h.queue != nil {
+		job := &queue.PurchaseJob{UserID: userID, BookingID: bookingID, IdempotencyKey: "razorpay-" + event.Payload.Order.Entity.ID}
+		if err := h.enqueue(c, func(ctx context.Context) error { return h.queue.EnqueuePurchaseJob(ctx, job) }); err == nil {
+			c.Status(http.StatusOK)
+			return
+		}
+	}
+	if _, err := h.bookingService.PurchaseBooking(c.Request.Context(), userID, bookingID); err != nil && !services.IsPermanentBookingError(err) {
+		log.Printf("Razorpay webhook: purchase booking_id=%s failed, Razorpay will retry: %v", bookingID, err)
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+	c.Status(http.StatusOK)
+}
+
+// validRazorpaySignature checks X-Razorpay-Signature: hex HMAC-SHA256 of the raw body.
+func validRazorpaySignature(body []byte, signature, secret string) bool {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	expected := hex.EncodeToString(mac.Sum(nil))
+	return signature != "" && hmac.Equal([]byte(expected), []byte(signature))
 }
 
 // BulkReserve godoc
