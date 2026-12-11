@@ -59,6 +59,8 @@ SEAT=$(jq -r '(.seats // .)[0].seat_number' /tmp/smoke_body)
 
 U1="$RUN-user1@example.com"; U2="$RUN-user2@example.com"
 T1=$(signup "$U1" "User One"); T2=$(signup "$U2" "User Two")
+code=$(req -X POST "$BASE/api/v1/auth/google" -d '{"credential":"forged.google.token"}')
+check "Google sign-in rejects a forged token" "$([[ $code == 40[14] ]] && echo ok || echo "http $code")" ok   # 404 = Google sign-in off
 check "weak password refused" "$(req -X POST "$BASE/api/v1/auth/register" -d "{\"email\":\"$RUN-weak@example.com\",\"password\":\"1234567\",\"full_name\":\"Weak\"}")" 400
 
 # 10 users race for the same seat: exactly one must win
@@ -81,6 +83,20 @@ code=$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve
 check "user2 blocked from same seat" "$([ "$(settle "$code" "$T2" /tmp/smoke_body)" != ok ] && echo ok)" ok
 
 KEY="smoke-$RANDOM-$RANDOM"
+check "start payment" "$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/$BOOKING/payment")" 200
+if [ "$(jq -r '.simulated // false' /tmp/smoke_body)" = true ]; then
+  echo "  INFO  payments: simulated (no Razorpay keys)"
+else
+  # With Razorpay keys a purchase is only recorded once Razorpay says the order is paid, and a script
+  # can't pay through the checkout: check the refusals, then mark the booking paid in the database
+  # (what the order.paid webhook leads to) so the replay and delete checks below still run.
+  echo "  INFO  payments: Razorpay test mode (order $(jq -r .order_id /tmp/smoke_body))"
+  code=$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY-unpaid" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
+  check "purchase before paying is refused" "$([ "$(settle "$code" "$T1" /tmp/smoke_body)" != ok ] && echo ok)" ok
+  check "webhook refuses an unsigned call" "$(req -X POST "$BASE/api/v1/webhooks/razorpay" -d '{}')" 400
+  psql "$DATABASE_URL" -qtAc "UPDATE bookings SET status='purchased', purchased_at=now() WHERE id='$BOOKING';
+    UPDATE seats SET status='sold' WHERE id=(SELECT seat_id FROM bookings WHERE id='$BOOKING')" >/dev/null
+fi
 pcode=$(req -H "Authorization: Bearer $T1" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
 first=$(cat /tmp/smoke_body)
 check "purchase" "$([ "$pcode" = 200 ] && echo ok || settle "$pcode" "$T1" /tmp/smoke_body)" ok

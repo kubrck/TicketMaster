@@ -1,6 +1,6 @@
 # TicketMaster: Complete Walkthrough
 
-*Updated 2026-11-30, matching commit `acabad3`, with the database cleaned up the same day. It covers how the system works end to end, for a user and for an admin, the code that matters, what was fixed and why, and what's still open.*
+*Updated 2026-12-11, matching commit `e7b5ebc`: Kafka (Aiven), the Neon read replica, Razorpay payments and Google sign-in are all live. It covers how the system works end to end, for a user and for an admin, the code that matters, what was fixed and why, and what's still open.*
 
 ---
 
@@ -12,7 +12,7 @@
 5. [User journey](#5-user-journey)
 6. [Admin journey](#6-admin-journey)
 7. [Background work: expiry and cleanup](#7-background-work-expiry-and-cleanup)
-8. [The Kafka path (in code, off in the demo)](#8-the-kafka-path-in-code-off-in-the-demo)
+8. [The Kafka path (live on Aiven)](#8-the-kafka-path-live-on-aiven)
 9. [Data model and Redis keys](#9-data-model-and-redis-keys)
 10. [Frontend structure](#10-frontend-structure)
 11. [Deployment and operations](#11-deployment-and-operations)
@@ -38,17 +38,24 @@
 | Vercel (frontend) | https://vercel.com/dashboard |
 | Neon (Postgres, SQL editor) | https://console.neon.tech/app/projects/sweet-heart-24409273 |
 | Upstash (Redis data browser) | https://console.upstash.com |
+| Aiven (Kafka, free tier) | https://console.aiven.io |
+| Razorpay (payments, **test mode**) | https://dashboard.razorpay.com |
+| Google Cloud (OAuth client for Google sign-in) | https://console.cloud.google.com/auth/clients |
 
 | Account | Role | Password |
 |---|---|---|
 | `admin@example.com` | **admin** (the only one) | In your private `summary.md` (kept out of this public repo) |
 | `johndoe@example.com` | user | In your private `summary.md` |
+| Any Google account | user | **Sign in with Google** on the login or sign-up page (§5.2) |
 
 > The old 6-digit password was guessed on Nov 16 and used to create an offensive event and venue (since deleted). Both accounts got a new, longer password on Nov 30, and login is now rate-limited (§13.9). Tokens issued before the change stay valid until they expire (at most 24 h).
 
-**Database contents** (cleaned up 2026-11-30): 2 users (`admin@example.com`, `johndoe@example.com`), 1 venue (Riverside Hall), 2 events (Midnight Jazz Session, Acoustic Sunday Brunch). All test users, Smoke Test Concerts, Smoke Arena venues and the old `demo-admin` account were removed.
+**Database contents** (cleaned up 2026-11-30, then used for testing): `admin@example.com`, `johndoe@example.com` and a few accounts created by Google sign-in; 2 events (Midnight Jazz Session ₹35, Acoustic Sunday Brunch ₹20). The smoke test deletes everything it creates.
 
-**Before the demo:** open `/health` about a minute early. Render's free server sleeps after 15 minutes idle, and API calls fail (time out) while it wakes up.
+**Before the demo:**
+- Open `/health` about a minute early. Render's free server sleeps after 15 minutes idle, and API calls fail (time out) while it wakes up.
+- Power on the Aiven Kafka service if it's off (it powers off after about 24 h idle). Bookings still work while it's off: they fall back to synchronous processing after 3 s (§8).
+- To pay in the demo (Razorpay test mode, no real money): **Pay → Netbanking → any bank → Success** in the test bank window.
 
 ---
 
@@ -66,15 +73,19 @@
                                                         └──────┬──────────────────┬──────────┘
                                                                ▼                  ▼
                                                     Neon PostgreSQL        Upstash Redis
-                                                    (source of truth)      (cache, rate limits,
-                                                     Singapore              idempotency, expiry
-                                                                            queue, pub/sub)
-                 Kafka: supported in code, OFF in the demo, so bookings run synchronously
+                                                    primary + read         (cache, rate limits,
+                                                    replica, Singapore     idempotency, expiry
+                                                                           queue, pub/sub)
+                                                    Aiven Kafka (free, Mumbai): booking and purchase
+                                                    commands, booking events, one dead-letter topic
+
+ Browser ──► Razorpay Checkout (payment popup)     Razorpay ──order.paid webhook──► Go server
+ Browser ──► Google Identity Services (sign-in)    Go server ──► Razorpay API (is the order paid?)
 ```
 
 - **Code layers:** `internal/handlers` (HTTP) → `internal/services` (business rules) → `internal/repository` (SQL) → `internal/database`.
 - **Vercel only serves the page.** The browser calls the API on Render directly (`https://ticketmaster-l6oa.onrender.com/api/v1`, allowed by CORS) and opens the WebSocket there too. Auth is a bearer token, not a cookie, so allowing any origin is safe. (It used to go through a Vercel `/api` rewrite; see §13.10 for why that stopped.)
-- **Everything runs in Singapore** (Render, Neon `ap-southeast-1`, Upstash `ap-southeast-1`), because each booking makes several database and Redis calls and the distance between them matters.
+- **The core runs in Singapore** (Render, Neon `ap-southeast-1`, Upstash `ap-southeast-1`), because each booking makes several database and Redis calls and the distance between them matters. Aiven's free Kafka is in Mumbai; it only carries async commands and events, so the extra hop is off the request path.
 
 ---
 
@@ -83,13 +94,13 @@
 [`cmd/server/main.go`](cmd/server/main.go)
 
 1. **Load config** from environment variables (`DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, limits, and so on).
-2. **Connect to Postgres**, with a pool of up to 25 connections, and a read replica if `DB_READ_URL` is set (it isn't in the demo).
+2. **Connect to Postgres**, with a pool of up to 25 connections, and the read replica from `DB_READ_URL` (a Neon read replica in the demo; without it, reads use the primary).
 3. **Run migrations** when `RUN_MIGRATIONS_ON_START=true`, creating the 5 tables if they're missing. The Docker startup command also runs `./migrate` first, which is harmless because every statement uses `IF NOT EXISTS`.
 4. **Connect to Redis.** Start the **WebSocket hub** and its Redis pub/sub listener, so updates reach clients on any server instance.
 5. **Start background jobs:**
    - the **expiry worker** (Redis queue, checks every 10 s)
    - the **cleanup job** (database scan every minute, as a safety net)
-6. **Check for Kafka.** If configured, start the booking and purchase workers, the queue monitor and the booking-event consumer. Otherwise, log *"bookings are processed synchronously"* and use `HubEventPublisher`, which sends booking changes straight to WebSocket clients.
+6. **Check for Kafka** (on in the demo). If configured, create missing topics, then start the booking and purchase workers, the queue monitor and the booking-event consumer; booking changes go out through `KafkaEventPublisher`. Otherwise, log *"bookings are processed synchronously"* and use `HubEventPublisher`, which sends booking changes straight to WebSocket clients.
 7. **Serve HTTP.** On SIGTERM, stop accepting requests and let in-flight ones finish (graceful shutdown).
 
 ---
@@ -104,7 +115,7 @@ Body cap         → request bodies over 1 MB are refused, so one upload can't e
 RequestID        → each request gets an ID, printed in every log line (request_id=…)
 AccessLog        → method, path, status, latency
 SimpleRateLimit  → 1000 requests/min per client IP (Redis)
-                   login/register: 20/min per IP · WebSocket connects: 30/min per IP
+                   login/register/Google sign-in: 20/min per IP · WebSocket connects: 30/min per IP
 RequireAuth      → protected routes only: verify the JWT
 RequireAdmin     → admin routes only: role must be "admin"
 ```
@@ -132,8 +143,8 @@ return 1
 
 | Access | Routes |
 |---|---|
-| **Public** | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `GET /api/v1/events`, `GET /api/v1/events/:id`, `GET /api/v1/events/:id/seats`, `GET /api/v1/ws`, `/health`, `/metrics`, `/docs` |
-| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/bulk-reserve`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id` |
+| **Public** | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/google`, `GET /api/v1/events`, `GET /api/v1/events/:id`, `GET /api/v1/events/:id/seats`, `GET /api/v1/ws`, `/health`, `/metrics`, `/docs`; `POST /api/v1/webhooks/razorpay` (no login: authenticated by Razorpay's signature) |
+| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/bulk-reserve`, `POST /api/v1/bookings/:id/payment`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id` |
 | **Admin** | `POST /api/v1/venues`, `GET /api/v1/venues`, `GET /api/v1/venues/:id`, `POST /api/v1/events`, **`DELETE /api/v1/events/:id`**, `GET /api/v1/admin/users`, `POST /api/v1/admin/users/:id/promote` and `/demote`, `GET /api/v1/admin/queue-metrics` |
 
 **Versioning:** every endpoint lives under **`/api/v1`**. The old unversioned `/api/...` paths still work as a **deprecated alias**: same handlers, same rate-limit budgets, and responses carry `Deprecation: true` and `Link: </api/v1>; rel="successor-version"`. A breaking change would go in `/api/v2` while `/api/v1` keeps serving existing clients; once traffic to the old version stops, it's removed.
@@ -160,7 +171,17 @@ token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 ```
 - **The role is inside the token,** so a newly promoted admin must log in again.
 - **Login takes about 0.5 s** on Render's 0.1 CPU, because bcrypt is deliberately slow to make password guessing expensive.
-- **Brute-force limit:** login and register share a budget of **20 attempts per IP per minute** (429 after that). Passwords must be **8 to 72 characters** (bcrypt ignores anything past 72 bytes).
+- **Brute-force limit:** login, register and Google sign-in share a budget of **20 attempts per IP per minute** (429 after that). Passwords must be **8 to 72 characters** (bcrypt ignores anything past 72 bytes).
+
+**Sign in with Google** ([`google_verifier.go`](internal/services/google_verifier.go), [`auth_service.go`](internal/services/auth_service.go)):
+- **The browser gets an ID token from Google** (Google's own button, [`GoogleSignInButton.tsx`](frontend/src/components/GoogleSignInButton.tsx)) and sends it to `POST /api/v1/auth/google`.
+- **The server checks the token itself** instead of trusting the browser: RS256 signature against Google's published certificates (cached for an hour, refetched when Google rotates keys), audience = our OAuth client ID, issuer = `accounts.google.com`, not expired.
+- **Then it picks the account:**
+  - a Google account seen before (matched on `google_id`, the token's stable `sub`) signs straight in, even if its email changed;
+  - otherwise the email must be **verified by Google**. If an account with that email exists, it's linked; if not, a new `user` account is created **without a password** (an empty hash, which bcrypt never matches, so password login can't get in);
+  - an account already linked to a *different* Google account is refused (409).
+- **It returns the same JWT as a password login,** so the rest of the app doesn't care how you signed in.
+- **Off unless configured:** without `GOOGLE_CLIENT_ID` (backend) and `VITE_GOOGLE_CLIENT_ID` (frontend), the endpoint returns 404 and the button isn't shown.
 
 ### 5.3 Browsing
 | Call | Data source | Notes |
@@ -190,13 +211,13 @@ const connect = () => {
   ws.onclose = () => { if (!stopped) retryTimer = setTimeout(connect, Math.min(30_000, 1000 * 2 ** attempt++)); };
 };
 ```
-- **On the server, every booking change** (reserve, purchase, cancel, expire) calls `publishEvent`. With Kafka off, `HubEventPublisher` turns it into a broadcast:
+- **On the server, every booking change** (reserve, purchase, cancel, expire) calls `publishEvent`. With Kafka on (the demo), `KafkaEventPublisher` writes it to `booking-events`, and the booking-event consumer clears the cache and broadcasts it. With Kafka off, `HubEventPublisher` broadcasts directly:
 ```go
 status, _ := seatStatusForBookingEvent(eventType) // reserved→"reserved", purchased→"sold", cancelled/expired→"available"
 p.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, status)
 ```
 - **The hub sends to local subscribers** and publishes to the Redis channel `websocket:seat_updates`, so other instances forward it to their clients.
-- **Measured live: 126 ms** from reservation to update. The page also re-fetches every 30 s as a fallback.
+- **Measured live: 126 ms** from reservation to update (measured before Kafka was turned on). The page also re-fetches every 30 s as a fallback.
 - **`/api/v1/ws` is public,** because browsers can't send auth headers on WebSockets, and seat status is already public through `/events/:id/seats`.
 
 ### 5.5 Reserving a seat: `POST /api/v1/bookings/reserve`
@@ -232,17 +253,29 @@ COMMIT;      -- any error → ROLLBACK, so nothing is half-done
 - publish, so every live seat map shows the seat as held
 - respond **201** with the booking
 
+**With Kafka on (the demo),** the handler doesn't run this itself: it answers **202** with a `job_id`, a worker runs the same steps, and the frontend polls the job (§8). If Kafka can't take the command within 3 s, the handler runs it synchronously and answers 201.
+
 **Why double-booking is impossible:** only one transaction can hold the seat's row lock; the status check happens while holding it; and the booking and seat change commit together or not at all. Bookings for **different seats** of the same event no longer block each other (§13.1).
 
 ### 5.6 My Tickets: `GET /api/v1/bookings/my-bookings`
-- **One SQL join** returns each booking with its event title, date, seat number and venue.
+- **One SQL join** returns each booking with its event title, date, seat number and venue. It reads from the replica, and unlike seat reads it has no read-your-writes marker, so a change you just made can take a moment (replica lag) to show (§14).
 - **Held bookings** show a *"min left to pay"* countdown, updated every 30 s, plus **Pay** and **Cancel** buttons.
 - **Purchased bookings** show **Confirmed**; cancelled and expired ones are listed under past bookings.
 
-### 5.7 Purchasing: `POST /api/v1/bookings/purchase`
-**The frontend sends `Idempotency-Key: purchase-<booking id>`**, the same key for every attempt to pay for that booking.
+### 5.7 Paying: `POST /api/v1/bookings/:id/payment`, then `POST /api/v1/bookings/purchase`
+Payments go through **Razorpay** in **test mode** (Stripe doesn't onboard Indian accounts), and prices are in rupees. Without Razorpay keys, the same flow runs with a simulated payment.
 
-**1. The idempotency middleware** ([`idempotency.go`](internal/middleware/idempotency.go)). Keys are **scoped to the logged-in user**:
+**1. Pay button → `POST /api/v1/bookings/:id/payment`** ([`booking_service.go`](internal/services/booking_service.go) `StartPayment`):
+- the booking must be yours and still `reserved`;
+- the hold is **extended by 5 minutes**, so it can't run out while you're in the payment window;
+- a **Razorpay order** is created for the price in paise (`POST /v1/orders`, with the booking, user, event and seat IDs in its `notes`), or the booking's existing order is reused. Its ID is stored in `bookings.payment_intent_id`;
+- the response gives the browser the order ID and the public key ID. Without keys it returns `{"simulated": true}`.
+
+**2. The browser opens Razorpay Checkout** ([`services/razorpay.ts`](frontend/src/services/razorpay.ts)). Card, UPI or netbanking details go straight from the browser to Razorpay; our server never sees them. The site's Content-Security-Policy allows exactly Razorpay's script, frame and API hosts.
+
+**3. Payment done → `POST /api/v1/bookings/purchase`** with an `Idempotency-Key` of `purchase-<booking id>-<random>`: one key per payment attempt, so a double submit replays the first answer but a new attempt isn't blocked by an old failure. With Kafka on, this answers 202 and the page waits for the job.
+
+**4. The idempotency middleware** ([`idempotency.go`](internal/middleware/idempotency.go)). Keys are **scoped to the logged-in user**:
 ```go
 userID, _ := c.Get("user_id")
 cacheKey := fmt.Sprintf("idempotency:%v:%s", userID, idempotencyKey)
@@ -251,28 +284,30 @@ lockKey  := fmt.Sprintf("idempotency:lock:%v:%s", userID, idempotencyKey)
 - **Saved response found:** **replay it**; the handler never runs.
 - **Otherwise:** take the lock with `SETNX` (30 s). A concurrent duplicate gets **409** *"already in progress"*.
 - **Success (2xx):** save the response for 24 h, then release the lock.
-- **Failure:** keep the lock until it expires, so a retry can't run while the original might still be in flight. Side effect: retrying a *failed* purchase within 30 s also gets 409.
-- **Why the per-user scoping matters:** before it, another user sending the same key would have been served *your* saved response. The smoke test now checks this.
+- **Failure:** keep the lock until it expires, so a retry with the same key can't run while the original might still be in flight.
+- **Why the per-user scoping matters:** before it, another user sending the same key would have been served *your* saved response. The smoke test checks this.
 
-**2. Service checks** ([`booking_service.go`](internal/services/booking_service.go)): the booking belongs to you, is `reserved`, and hasn't expired. An expired one is released on the spot.
+**5. The server asks Razorpay, not the browser, whether it's paid** (`completePaidBooking`, [`payment_service.go`](internal/services/payment_service.go)):
+- already `purchased` → return it unchanged;
+- no order on the booking → **400**;
+- `GET /v1/orders/:id`: `paid` counts as paid; if a payment is only *authorized*, the server captures it; anything else → **402** *"payment has not been completed"*. So a forged "success" from the browser can't buy a seat.
 
-**3. Extend the hold by 2 minutes,** so it can't expire mid-payment.
+**6. The `CompletePaidPurchase` transaction** ([`booking_repository.go`](internal/repository/booking_repository.go)):
+- `purchased` → no-op (a retried webhook or double submit is harmless);
+- `reserved`, even if the hold just ran out but wasn't released yet → booking `purchased`, seat `sold`;
+- already `expired`/`cancelled` (a **late payment**) → lock the seat: if it's still free, the customer gets it; if someone else holds or bought it, **the payment is refunded automatically** through Razorpay and the API answers **409**.
 
-**4. Payment intent:**
-- **No Stripe key:** payment is **simulated** (`payment_intent_id = "sim_<booking id>"`).
-- **`STRIPE_SECRET_KEY` set:** the same code calls real Stripe.
+**7. Remove it from the expiry queue, clear the cache, publish** (the seat turns **sold** everywhere), and return **200**.
 
-**5. The `CompletePurchase` transaction:**
-- lock the booking (`FOR UPDATE`)
-- if it's already `purchased`, return it unchanged (a second layer of idempotency)
-- otherwise set the booking to `purchased`, set the seat to `sold`, and commit
+**The webhook: `POST /api/v1/webhooks/razorpay`.** If the browser closes right after paying, step 3 never happens. Razorpay calls this webhook with `order.paid`:
+- the body must carry a valid `X-Razorpay-Signature` (HMAC-SHA256 of the raw body with `RAZORPAY_WEBHOOK_SECRET`, compared in constant time), otherwise **400**;
+- the booking and user come from the order's `notes`, and the same purchase job runs (idempotency key `razorpay-<order id>`), through Kafka or directly;
+- it answers 500 only for errors worth retrying, so Razorpay redelivers those and nothing else.
 
-**6. Remove it from the expiry queue and charge.** If the charge fails, the purchase is reverted.
-
-**7. Clear the cache, publish** (the seat turns **sold** everywhere), and return **200**.
+**Simulated mode (no Razorpay keys):** the hold is extended by 2 minutes, `payment_intent_id` becomes `sim_<booking id>`, and `CompletePurchase` marks it purchased. This is what local development and the Go tests use.
 
 ### 5.8 Cancelling: `DELETE /api/v1/bookings/:id`
-Only **your own `reserved`** bookings can be cancelled; purchased tickets can't. In one transaction, the booking becomes `cancelled` and the seat becomes `available`. Then the booking leaves the expiry queue, the cache is cleared, and the change is published so live maps show the seat free.
+Only **your own `reserved`** bookings can be cancelled; purchased tickets can't. If its Razorpay order turns out to be paid already, the purchase is completed instead and the cancel is refused. Otherwise, in one transaction, the booking becomes `cancelled` and the seat becomes `available`. Then the booking leaves the expiry queue, the cache is cleared, and the change is published so live maps show the seat free.
 
 ### 5.9 State machines
 ```
@@ -281,6 +316,8 @@ Seat:     available ──reserve──► reserved ──purchase──► sold
               └───cancel / expire───┘
 
 Booking:  reserved ──► purchased | cancelled | expired
+          expired/cancelled ──late payment, seat still free──► purchased
+                            ──late payment, seat taken──────► refunded, stays expired
 ```
 
 ---
@@ -354,6 +391,8 @@ A held seat that isn't paid for within **10 minutes** is released by two mechani
    - **Partitioned work:** bookings are split into partitions by ID (`EXPIRY_RELEASE_*` settings), so several instances can share the work. The demo runs 1 worker to save Upstash commands.
 2. **Cleanup job** ([`cleanup_worker.go`](internal/services/cleanup_worker.go), every minute): finds `reserved` bookings past `expires_at`, in case Redis lost something. If the database keeps failing, it backs off, waiting up to 15 minutes between attempts.
 
+**Before releasing a hold that has a Razorpay order,** the server asks Razorpay whether it was paid. If it was (the customer paid at the last second), the purchase is completed instead of releasing the seat.
+
 **Both use the same release transaction as cancel:**
 - the booking becomes `expired` and the seat `available`
 - it's guarded by `expires_at <= now()`, so a booking paid at the last second can't be released
@@ -361,21 +400,21 @@ A held seat that isn't paid for within **10 minutes** is released by two mechani
 
 ---
 
-## 8. The Kafka path (in code, off in the demo)
+## 8. The Kafka path (live on Aiven)
 
-With `KAFKA_BROKERS` set:
+The demo runs it on Aiven's free Kafka. With `KAFKA_BROKERS` set:
 1. **`/reserve` and `/purchase` return 202 Accepted** with a `job_id` immediately.
 2. **The command is written to a Kafka topic** (`booking-commands` / `purchase-commands`).
 3. **A worker consumes it and runs the same service code** (`ReserveSeat` / `PurchaseBooking`). It writes the result to Redis as `job:status:<id>` (kept 24 h).
    - **Permanent "no"s** (seat taken, ticket limit, expired booking) mark the job `failed` immediately.
-   - **Temporary errors** (seat lock busy, database hiccup) are retried up to `QUEUE_MAX_RETRIES` times, then the job moves to a **dead-letter topic** (`*-dlq`).
+   - **Temporary errors** (seat lock busy, database hiccup) are retried up to `QUEUE_MAX_RETRIES` times, then the job moves to a **dead-letter topic** (`*-dlq` by default; the demo points all three at one `dead-letters` topic).
    - **Messages are keyed by event ID,** so one event's bookings stay in order on one partition.
    - **Offsets are committed after every message, and the worker skips jobs that already finished,** so a crash replays at most one message, harmlessly (at-least-once delivery with an idempotent consumer).
 4. **The frontend polls** `GET /api/v1/bookings/job/:id` until the job is done (`waitForJobCompletion`).
-5. **Booking events** go to `booking-events`. The consumer group `booking-event-consumers` clears the cache and sends the WebSocket updates. Malformed events go to `booking-events-dlq`.
+5. **Booking events** go to `booking-events`. The consumer group `booking-event-consumers` clears the cache and sends the WebSocket updates. Malformed events go to the dead-letter topic.
 6. **A queue monitor** logs alerts when queue lengths or dead-letter counts pass their thresholds.
 
-**Managed Kafka:** the client supports SASL (PLAIN, SCRAM-SHA-256/512) over TLS, so it can use Aiven's free Kafka (5 topics, 2 partitions: the three dead-letter topics share one). Setup is in the README. If the broker can't be reached, `/reserve` and `/purchase` fall back to synchronous processing after 3 s. Aiven powers a free service off after about 24 h without traffic, and without the fallback bookings would fail. **It runs locally:** `docker compose up -d --build` starts Postgres, Redis, Kafka (the official `apache/kafka` image) and the API on `localhost:8080`, all self-contained. It doesn't read `.env`, so it never touches Neon or Upstash. `docker compose down -v` removes it.
+**Managed Kafka (live since Dec 11):** the client supports SASL (PLAIN, SCRAM-SHA-256/512) over TLS with a custom CA, and the demo uses Aiven's free plan with SCRAM-SHA-512 (5 topics, 2 partitions: `booking-commands`, `purchase-commands`, `booking-events`, and one shared `dead-letters`). The app creates the topics on startup. Setup is in the README; the smoke test prints *booking mode: async via Kafka (202)* when it's on. If the broker can't be reached, `/reserve` and `/purchase` fall back to synchronous processing after 3 s. Aiven powers a free service off after about 24 h without traffic, and without the fallback bookings would fail. **It runs locally:** `docker compose up -d --build` starts Postgres, Redis, Kafka (the official `apache/kafka` image) and the API on `localhost:8080`, all self-contained. It doesn't read `.env`, so it never touches Neon or Upstash. `docker compose down -v` removes it.
 
 ---
 
@@ -391,11 +430,11 @@ Delete a user  → their bookings
 ```
 | Table | Key columns |
 |---|---|
-| `users` | `email` (unique), `password_hash` (bcrypt), `full_name`, `role` (`user` / `admin`) |
+| `users` | `email` (unique), `password_hash` (bcrypt; empty for Google-only accounts, which never matches), `full_name`, `role` (`user` / `admin`), `google_id` (unique, set by Google sign-in) |
 | `venues` | `name`, `address`, `capacity` |
 | `events` | `venue_id`, `title`, `description`, `event_date`, `ticket_price`, `total_seats`, `created_by` (`available_seats` is computed on read; the stored column is no longer used) |
 | `seats` | `event_id`, `seat_number` (unique per event), `status` (`available` / `reserved` / `sold`), `reserved_until` |
-| `bookings` | `user_id`, `event_id`, `seat_id`, `status` (`reserved` / `purchased` / `cancelled` / `expired`), `total_amount`, `expires_at`, `purchased_at`, `payment_intent_id` |
+| `bookings` | `user_id`, `event_id`, `seat_id`, `status` (`reserved` / `purchased` / `cancelled` / `expired`), `total_amount`, `expires_at`, `purchased_at`, `payment_intent_id` (Razorpay order ID, or `sim_<id>` when simulated) |
 
 ### Redis
 | Key | Purpose | Lifetime |
@@ -420,16 +459,17 @@ Delete a user  → their bookings
 
 | Piece | Role |
 |---|---|
-| `context/AuthContext.tsx` | Login state, token storage, login/register/logout |
+| `context/AuthContext.tsx` | Login state, token storage, login/register/Google sign-in/logout |
+| `components/GoogleSignInButton.tsx` | Loads Google Identity Services and renders Google's button; hidden without `VITE_GOOGLE_CLIENT_ID` |
 | `components/ProtectedRoute.tsx` | Redirects to `/login` if logged out; `requireAdmin` sends non-admins home |
 | `components/layout/Header.tsx` | Navigation; the **Admin** link only for admins; theme toggle |
 | `pages/HomePage.tsx` | Hero, "next up" ticket, on-sale list |
 | `pages/EventsPage.tsx` | All events with search |
 | `pages/EventDetailPage.tsx` | Seat map, live WebSocket, reserve |
-| `pages/MyBookingsPage.tsx` | Held and purchased tickets, pay, cancel, countdown |
+| `pages/MyBookingsPage.tsx` | Held and purchased tickets, pay (Razorpay Checkout), cancel, countdown |
 | `pages/AdminPage.tsx` | Create venue and event, list and delete events |
-| `services/*.ts` | API calls (`api.ts` axios client, `WS_URL`) |
-| `vercel.json` | Forwards `/api/*` to Render; sends all other paths to `index.html` |
+| `services/*.ts` | API calls (`api.ts` axios client, `WS_URL`); `razorpay.ts` loads Razorpay Checkout and opens it for an order |
+| `vercel.json` | Security headers (the CSP allows only the API, Razorpay and Google sign-in hosts) and sends every path to `index.html`; its old `/api/*` rewrite to Render is unused (§13.10) |
 
 **Local dev:** `cd frontend && npm run dev`. Vite proxies `/api` (including the WebSocket) to `localhost:8080`. Set `API_PROXY_TARGET=https://ticketmaster-l6oa.onrender.com` to use the live API instead.
 
@@ -440,6 +480,11 @@ Delete a user  → their bookings
 - **Backend:** a push to `main` makes **Render** rebuild the Docker image (a Go build stage, then a small Alpine image running as a non-root user), run migrations, and start the server, which takes about 1.5–5 min.
 - **Frontend:** a push to `main` makes **Vercel** rebuild the React app in about 30 s.
 - **Secrets:** they live in Render's environment variables and the local `.env`, which is git-ignored. `.dockerignore` keeps `.env` out of the image.
+- **Environment variables added in December** (all in `.env.example`):
+  - Render: `DB_READ_URL` (replica); `KAFKA_BROKERS`, `KAFKA_SASL_MECHANISM`, `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_TLS`, `KAFKA_CA_CERT`, the topic settings; `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`; `GOOGLE_CLIENT_ID`.
+  - Vercel: `VITE_GOOGLE_CLIENT_ID`. It's built into the page, so changing it needs a new deploy.
+  - Razorpay dashboard (test mode): a webhook to `https://ticketmaster-l6oa.onrender.com/api/v1/webhooks/razorpay` for `order.paid`, with the same secret as `RAZORPAY_WEBHOOK_SECRET`.
+  - Google Cloud: an OAuth web client whose authorized JavaScript origins are the Vercel site and `http://localhost:5173`.
 - **Observability:**
   - `/health`: health check
   - `/metrics`: Prometheus metrics, including queue metrics
@@ -453,6 +498,10 @@ Delete a user  → their bookings
 | Neon | 100 CU-hours/month, 1 GB, sleeps after 5 min | Awake whenever Render is awake |
 | Upstash | 500K commands/month, 250 MB, 10 GB bandwidth | About 2 commands per API call; the expiry worker uses about 360–720 per hour while awake |
 | Vercel | 100 GB transfer, non-commercial use | Not a concern |
+| Neon read replica | Shares the project's compute hours | Sleeps with the primary |
+| Aiven Kafka (Free-0) | 5 topics, 2 partitions, **powers off after ~24 h idle** | Power it on before a demo; bookings fall back to synchronous meanwhile |
+| Razorpay | Test mode | Free; no real money moves |
+| Google sign-in | Free | While the OAuth app is in "Testing", only listed test users can sign in |
 
 **Never use an uptime pinger** to keep Render awake. Running all month, it would use up Neon's compute hours by about day 16 and push past Upstash's command limit.
 
@@ -462,10 +511,13 @@ Delete a user  → their bookings
 
 | Test | What it proves | Run it |
 |---|---|---|
-| `scripts/smoke_test.sh` | **24 end-to-end checks**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Deletes everything it created. Uses 15 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
+| `scripts/smoke_test.sh` | **26 end-to-end checks (28 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
 | `TestReserveSeatConcurrentBuyers` | **50 goroutines race for one seat** against real Postgres. Checks exactly 1 winner, 49 clean rejections, 1 active booking, the right seats held and free, **1 seat left** (computed count), and exactly 1 live update. Passes under `-race`. | below |
 | `TestReserveSeatTicketLimit` | **One buyer fires 12 reservations at once**: exactly 10 succeed and 2 get the ticket-limit error. It caught a real bug in the first version (below). | below |
 | `TestDeleteEventProtectsSoldTickets` | An event with a sold ticket is refused without `force`, the purchase survives, the forced delete removes everything, and a second delete gets "not found" | below |
+| Payments tests | A fake Razorpay server: paid and unpaid orders, an authorized payment captured once, bad keys, refunds made once and skipped when already refunded; the webhook refuses missing, wrong or tampered signatures; `TestCompletePaidPurchase` (real Postgres) covers paying after the hold ran out, with the seat still free or taken | `go test ./internal/...` |
+| Google sign-in tests | `TestGoogleVerifier`: a valid token passes; wrong audience, wrong issuer, expired, unknown key, forged signature and garbage are refused. `TestGoogleLogin` (real Postgres): create, sign in again after an email change, unverified email refused, link to a password account (password still works), a second Google account refused | `go test ./internal/services -run Google` |
+| Kafka client config tests | Plaintext, SCRAM, bad mechanism, bad CA, CA with escaped newlines | `go test ./internal/config` |
 | WebSocket load test (local script, not in the repo) | **60,000 concurrent WebSocket clients on one server instance** (Dec 2, 8-core laptop, no Kafka): all 60,000 connected in 10.6 s, every seat update reached **all 60,000** in 5 of 5 rounds (p50 164–309 ms, p99 under 440 ms), 0 dropped, about **20 KB per connection** (1.2 GB peak), 0 errors. Each simulated client gets its own IP (`CF-Connecting-IP`) so the 30-per-IP connect limit doesn't stop it, and they're spread over 4 loopback addresses, because one address only allows about 28K connections to one port. | Ran locally; script kept private |
 
 ```bash
@@ -490,7 +542,7 @@ These make good interview stories: what you found, why it mattered, and what you
 - **After:** one transaction with one `generate_series` INSERT.
 
 ### 13.3 Idempotency gaps (commit `acabad3`)
-- **The frontend never sent an `Idempotency-Key`,** so only API clients were protected. It now sends `purchase-<booking id>`.
+- **The frontend never sent an `Idempotency-Key`,** so only API clients were protected. It then sent `purchase-<booking id>`; since the Razorpay work it sends one key per payment attempt (§5.7).
 - **Keys were global, not per user,** so anyone sending the same key would get the first user's saved response. They're now `idempotency:<user>:<key>`, and the smoke test checks that another user can't get your saved response.
 
 ### 13.4 Rate limit could be bypassed (commit `acabad3`)
@@ -538,12 +590,30 @@ The admin page for venues and events, and event deletion with the sold-ticket gu
 - `/api` stays as a deprecated alias (`Deprecation` and `Link` headers), so nothing that used the old paths broke. Both prefixes are registered from one loop over the same handlers and middleware, and the rate-limit and idempotency keys don't include the path, so a client can't double its budget by switching prefixes.
 
 ### 13.12 Kafka bugs found by running it locally (Dec 3)
-Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing, then a hard crash) found four bugs. None of them affected the live site, which runs without Kafka.
+Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing, then a hard crash) found four bugs. None of them affected the live site, which ran without Kafka at the time.
 - **Half the partitions were never read.** `routes.go` created a second queue, and creating a queue joins the consumer group. Kafka gave that idle member 3 of the 6 partitions, so bookings for any event hashed there sat unprocessed forever. **Fix:** one queue per process, created in `main.go` and passed to the routes.
 - **Every failure was retried, then dead-lettered.** A normal "seat already taken" was retried 3 times and landed in the DLQ, which is meant for jobs that broke. **Fix:** permanent errors mark the job `failed`; only temporary ones retry (`isPermanentBookingError`, with a unit test).
 - **The queue-depth metric only went up,** because failed messages never decremented it. Fixed by the same change: once the outcome is recorded, the message counts as handled.
 - **A crash replayed old jobs.** Offsets were only committed when a consumer-group generation ended, and that commit also skipped one message if nothing had been read. After a `SIGKILL`, the last round's successful jobs were re-run and flipped to `failed`; a released seat could even have been reserved again. **Fix:** commit after every message, and skip jobs whose status is already final (idempotent consumer). Verified: after a crash, statuses are unchanged and nothing is reprocessed.
 - **The local Docker setup itself:** `docker-compose.yml` loaded `.env` (the live Neon and Upstash URLs win over `DB_HOST`/`REDIS_HOST`), and its Bitnami Kafka image is no longer published. It's now self-contained and uses `apache/kafka:3.7.0`.
+
+### 13.13 Kafka and the read replica went live (Dec 11)
+- **Kafka:** Aiven's free plan needs SASL over TLS, which the client didn't support. Added SASL (PLAIN, SCRAM-SHA-256/512) and TLS with a custom CA, built once from config and used by producers, consumers, the admin client that creates topics, and the dead-letter writers. Tested first against a local SASL broker, then against Aiven, then in production: the smoke test runs in *async via Kafka (202)* mode.
+- **Fallback:** if Kafka can't take a command within 3 s (for example, Aiven powered the free service off), `/reserve` and `/purchase` process it synchronously instead of failing.
+- **Smoke test:** it assumed 201/200 answers, so it failed as soon as Kafka was on. It now follows each 202 job to its result.
+- **Read replica:** a Neon read replica on the direct (not pooled) host, set as `DB_READ_URL`. The existing read routing started using it; checked by seeing the live app's seat query on the replica.
+
+### 13.14 Payments with Razorpay (Dec 11)
+- **Why Razorpay:** Stripe doesn't onboard accounts from India. Stripe was removed and prices are shown in rupees.
+- **Design:** the server never trusts the browser's "paid". It asks Razorpay for the order's status before recording a purchase, and the signed `order.paid` webhook covers a browser that closes after paying. A payment that lands after the hold ran out keeps the seat if it's still free and is refunded automatically if not. Razorpay orders can't be cancelled, so that late-payment path is the only safe answer.
+- **Bug: My Tickets didn't wait for Kafka.** With Kafka on, purchase answers 202, but the page treated that as done and refreshed before the job ran. It now waits for the job's result.
+- **Bug: the payment window never opened in production.** The CSP only allowed the site's own scripts, so the browser blocked Razorpay's `checkout.js` ("Could not load the payment window"). It worked locally because the dev server sends no CSP. Fixed by allowing exactly Razorpay's script, frame, API and image hosts, and checked by serving a production build locally with the production header.
+- **Smoke test:** with real keys, an unpaid purchase is refused, so the test now detects the payment mode (§12).
+
+### 13.15 Sign in with Google (Dec 11)
+- The server verifies Google's ID token itself (signature against Google's certificates, audience, issuer, expiry) and issues its usual JWT, with no new Go dependency: `golang-jwt` was already there.
+- **Account takeover was the risk to design against:** linking by email only happens when Google says the email is verified, accounts are then matched by Google's stable `sub` rather than the email, and an account linked to one Google account can't be claimed by another. Google-only accounts get an empty password hash, which bcrypt never matches.
+- The CSP allows Google's sign-in hosts, and the button only appears when a client ID is configured.
 
 ---
 
@@ -551,17 +621,20 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 
 | # | Gap | Notes |
 |---|---|---|
-| 1 | **Say "60K concurrent WebSocket connections", not "50K+ concurrent requests"** | **60K concurrent WebSocket connections is measured** (§12): one instance, on a laptop. HTTP throughput is only measured on Render's free plan (about 120–200 API requests per second). The README's "50K+ concurrent requests through Kafka" is a different claim, and nothing has measured it. |
-| 2 | **Kafka isn't running in the demo** | The code path exists, but no free managed Kafka is available. |
-| 3 | **No read replica is configured** | Read/write routing exists (`GetReadDB`, read-your-writes markers); `DB_READ_URL` is unset. |
-| 4 | **Tokens can't be revoked** | JWTs live 24 h in `localStorage`; a logout or password change doesn't end old sessions. Rotating `JWT_SECRET` on Render logs everyone out. |
-| 5 | **The ticket limit is per account** | Sign-up needs no email verification, so a determined scalper can make more accounts (slowed by the 20/min sign-up limit). Real fixes: email or phone verification, CAPTCHA, a queue. |
-| 6 | **Free tier can be flooded** | Any 0.1-CPU server can be overwhelmed by enough traffic; the limits raise the cost, they don't make it immune. |
-| 7 | **Delete vs. concurrent purchase** | A purchase that commits at the exact moment of a delete isn't re-checked (marked `shortcut:` in the code). Fix: lock the event row during delete. |
-| 8 | **A purchase retried within 30 s of a *failure* gets 409** | A side effect of the idempotency lock being held after failures. |
-| 9 | **Cold start** | The first requests after 15 idle minutes time out (10 s) while Render wakes up. A frontend retry for GET requests would hide it. |
-| 10 | **Venues can't be deleted from the UI** | API or SQL only. |
-| 11 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |
+| 1 | **Say "60K concurrent WebSocket connections", not "50K+ concurrent requests"** | **60K concurrent WebSocket connections is measured** (§12): one instance, on a laptop. HTTP throughput is only measured on Render's free plan (about 120–200 API requests per second). Nothing has measured "50K concurrent requests", and the README no longer claims it. |
+| 2 | **Payments are in test mode** | Going live needs Razorpay account activation (KYC) and live keys. There's no admin refund screen; refunds only happen automatically for late payments. |
+| 3 | **Swagger is missing the December endpoints** | `POST /auth/google` and `POST /bookings/{id}/payment` have annotations in the code but `docs/docs.go` wasn't regenerated (`swag init`); `POST /webhooks/razorpay` has no annotation. |
+| 4 | **My Tickets reads from the replica without read-your-writes** | Seat reads switch to the primary right after your own change; the my-bookings query doesn't, so a booking you just changed can show its old state for a moment (replica lag). |
+| 5 | **Tokens can't be revoked** | JWTs live 24 h in `localStorage`; a logout or password change doesn't end old sessions. Rotating `JWT_SECRET` on Render logs everyone out. |
+| 6 | **The ticket limit is per account** | Sign-up needs no email verification, so a determined scalper can make more accounts (slowed by the 20/min sign-up limit). Google sign-in only accepts verified emails, but anyone can make Google accounts. Real fixes: phone verification, CAPTCHA, a queue. |
+| 7 | **Free tier can be flooded** | Any 0.1-CPU server can be overwhelmed by enough traffic; the limits raise the cost, they don't make it immune. |
+| 8 | **Delete vs. concurrent purchase** | A purchase that commits at the exact moment of a delete isn't re-checked (marked `shortcut:` in the code). Fix: lock the event row during delete. |
+| 9 | **A retry with the same idempotency key within 30 s of a *failure* gets 409** | A side effect of the lock being held after failures. The frontend now uses a new key per payment attempt, so this only affects API clients. |
+| 10 | **Cold start** | The first requests after 15 idle minutes time out (10 s) while Render wakes up. A frontend retry for GET requests would hide it. |
+| 11 | **Venues can't be deleted from the UI** | API or SQL only. |
+| 12 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |
+| 13 | **Razorpay's bank window can close itself on a tiling window manager** | Seen on Hyprland in every browser: the test bank popup closes a fraction of a second after opening, unless it's floating. Fine on Windows and other desktops; on Hyprland use a floating workspace. |
+| 14 | **Local hold countdown is off on a non-UTC machine** | `bookings.expires_at` is `timestamp without time zone` and Go writes local time, so on an IST laptop My Tickets shows about 5 h 30 min too long. Production runs in UTC, so it's correct there. Fix: `timestamptz`. |
 
 ---
 
@@ -577,7 +650,7 @@ Two layers. First, an idempotency middleware: the client sends a key, the first 
 Holds last 10 minutes. A Redis sorted-set queue with leases releases them within about 10 s of expiry, and a database scan every minute catches anything Redis missed. Releases are guarded by `expires_at <= now()`, so a last-second payment wins.
 
 **"Where's the bottleneck?"**
-It *was* the event-row counter that serialized every booking for an event; I found it while writing the concurrency test and removed it. Now it's the single 0.1-CPU instance (bcrypt-heavy logins most of all), then Postgres connections. To scale: more instances (the server is stateless, and WebSocket fan-out uses Redis pub/sub), Kafka to absorb spikes, and read replicas for seat maps.
+It *was* the event-row counter that serialized every booking for an event; I found it while writing the concurrency test and removed it. Now it's the single 0.1-CPU instance (bcrypt-heavy logins most of all), then Postgres connections. Kafka already absorbs booking spikes (202 Accepted, workers drain the queue) and a read replica serves seat maps and event pages. Next: more instances (the server is stateless, and WebSocket fan-out uses Redis pub/sub) and more partitions.
 
 **"How does real-time work across multiple servers?"**
 Each instance runs a WebSocket hub. A booking change is broadcast to local subscribers and published to a Redis channel; every other instance receives it and forwards it to its own clients.
@@ -597,13 +670,20 @@ URL versioning: everything is under `/api/v1`. The unversioned `/api` still work
 **"What happens if a Kafka worker crashes mid-job?"**
 Delivery is at-least-once: the offset is committed after each message, so a crash replays at most the one in flight. The worker is idempotent: it checks the job's status in Redis and skips jobs that already finished. The database is the final safety net, because the seat row lock means a replayed reservation can't double-book. I found this by actually killing the worker locally: before the fix, a crash re-ran a whole batch and flipped successful jobs to "failed".
 
+**"How do payments work, and what if the browser lies?"**
+Razorpay in test mode. Clicking Pay creates a Razorpay order and extends the hold by 5 minutes; card or UPI details go from the browser straight to Razorpay. Afterwards the server asks Razorpay whether the order is paid before it records anything, so a faked "success" gets 402. A signed `order.paid` webhook covers a closed tab. If the payment lands after the hold expired, the customer keeps the seat if it's free; if someone else took it, the payment is refunded automatically.
+
+**"How does Google sign-in work, and can it take over accounts?"**
+The browser gets an ID token from Google; the server verifies its signature against Google's keys plus the audience, issuer and expiry, then issues our normal JWT. It only links to an existing account when Google says the email is verified; after that it matches on Google's stable user ID, and an account already linked to one Google account can't be claimed by another.
+
 **"How is admin access enforced?"**
 The role is inside the signed JWT. The UI hides admin pages, but the server's `RequireAdmin` middleware is what enforces it; calling admin endpoints directly as a user returns 403.
 
 **"What would you do next?"**
-Measure real load with k6 and Kafka; add a read replica; add Redis-based seat holds for extreme spikes; frontend retries for cold starts; rotate secrets and add audit logs for admin actions.
+Measure real load with k6 through Kafka; Razorpay live mode with an admin refund screen; read-your-writes for My Tickets; Redis-based seat holds for extreme spikes; frontend retries for cold starts; revocable sessions and audit logs for admin actions.
 
 ### Resume bullets (accurate as of now)
-> • Built a ticketing backend in Go with an async booking pipeline on Kafka (202 Accepted, retries, dead-letter topics) and a synchronous fallback; deployed live on Render, Vercel, Neon and Upstash.
+> • Built a ticketing backend in Go with an async booking pipeline on Kafka (202 Accepted, retries, dead-letter topics, SASL/TLS to managed Aiven Kafka) and a synchronous fallback; deployed live on Render, Vercel, Neon (with a read replica) and Upstash.
+> • Integrated Razorpay payments (server-side payment verification, HMAC-signed webhooks, automatic refunds for late payments) and Google sign-in (server-side ID-token verification, verified-email-only account linking).
 > • Prevented double-booking and duplicate charges with PostgreSQL row-level locks (`SELECT … FOR UPDATE NOWAIT`) and per-user Redis idempotency keys, proven by a concurrent integration test (50 simultaneous buyers, exactly 1 wins); removed an event-row lock hotspot that serialized all bookings per event.
 > • Delivered real-time seat maps via WebSocket broadcasts with Redis pub/sub fan-out across instances, load-tested to 60K concurrent connections on a single instance (every update delivered to all 60K, p99 < 440 ms, ~20 KB per connection); smoothed ticket-drop spikes with Redis per-event and per-user admission control and caching, with read/write routing ready for PostgreSQL read replicas.

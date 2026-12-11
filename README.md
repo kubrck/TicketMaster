@@ -17,15 +17,16 @@ A high-concurrency event ticketing system built with Go, PostgreSQL, and Redis.
 
 ### Core Features
 
-- User authentication with JWT
+- User authentication with JWT, plus Sign in with Google
 - Role-based access control (Admin/User)
 - Event and venue management
 - Seat booking with concurrency control
 - Booking lifecycle: Reserve (10min) → Purchase → Release
+- Payments through Razorpay (test mode; simulated when no keys are set), prices in INR
 
 ### Advanced Features
 
-- **Asynchronous Processing**: Event-driven architecture with Kafka command consumers for handling 50K+ concurrent requests
+- **Asynchronous Processing**: Kafka command consumers absorb booking spikes (HTTP 202 + job status), with a synchronous fallback when Kafka is unreachable
 - **Domain Event Consumers**: Kafka booking event consumers update cache and broadcast seat changes across instances
 - **Idempotency**: Prevents duplicate charges with idempotency keys (critical for financial systems)
 - **Real-Time Updates**: WebSocket server for live seat availability updates
@@ -107,7 +108,7 @@ The system uses PostgreSQL's `SELECT FOR UPDATE` with `NOWAIT` to prevent double
 
 **Real-Time Seat Availability**: WebSocket server broadcasts seat status changes to all connected clients, eliminating the need for polling.
 
-**Database Read Replicas**: Supports read/write separation with automatic failover. Read queries use replicas, writes use primary database.
+**Database Read Replicas**: Set `DB_READ_URL` to send read queries (event pages, seat maps, my bookings) to a replica; writes always use the primary. Right after a user's own seat change, their seat reads go to the primary (read-your-writes). Without `DB_READ_URL`, everything uses the primary.
 
 **Event-Aware Admission Control**: Reservation requests are admitted by event ID using Redis-backed sliding windows. Configure with `BOOKING_ADMISSION_WINDOW_SEC`, `BOOKING_ADMISSION_EVENT_LIMIT`, and `BOOKING_ADMISSION_CLIENT_LIMIT`.
 
@@ -129,6 +130,32 @@ QUEUE_MONITOR_INTERVAL_SEC=300   # the monitor reads Redis on every tick; keeps 
 ```
 
 Select SASL under Connection information and use the port it shows (on the free plan it is the same port as the client-certificate connection). The app creates missing topics on startup. If the log shows `Warning: ensure Kafka topics`, create `booking-events`, `booking-commands`, `purchase-commands` and `dead-letters` (2 partitions each) in the Aiven console. If Kafka can't be reached, reserve and purchase fall back to synchronous processing after 3 seconds (201 instead of 202), so a powered-off broker doesn't take bookings down.
+
+## Payments with Razorpay
+
+Without keys, purchases are simulated. To take payments (test mode is free and moves no real money):
+
+1. In the Razorpay dashboard (Test mode), create API keys and set them on the server:
+   ```bash
+   RAZORPAY_KEY_ID=rzp_test_...
+   RAZORPAY_KEY_SECRET=<key secret>
+   ```
+2. Under Webhooks, add `https://<api host>/api/v1/webhooks/razorpay` with the event `order.paid` and a secret you choose, and set that secret as `RAZORPAY_WEBHOOK_SECRET`.
+3. The frontend's CSP (`frontend/vercel.json`) already allows Razorpay Checkout.
+
+Flow: **Pay** calls `POST /api/v1/bookings/:id/payment`, which creates a Razorpay order and extends the hold by 5 minutes; the browser opens Razorpay Checkout; then `POST /api/v1/bookings/purchase` records the purchase only after the server confirms with Razorpay that the order is paid (402 otherwise). The signed `order.paid` webhook records it even if the browser closes. A payment that arrives after the hold expired keeps the seat if it's still free; otherwise it's refunded automatically. To test a payment: **Netbanking → any bank → Success**.
+
+## Sign in with Google
+
+1. In Google Cloud Console, create an OAuth client of type **Web application** and add your site (and `http://localhost:5173` for development) under **Authorized JavaScript origins**. No redirect URI is needed.
+2. Set the client ID on both sides:
+   ```bash
+   GOOGLE_CLIENT_ID=<id>.apps.googleusercontent.com        # backend
+   VITE_GOOGLE_CLIENT_ID=<same id>                          # frontend (build time)
+   ```
+3. While the OAuth app is in Testing, add test users under **Audience**, or publish it.
+
+The backend verifies Google's ID token (signature, audience, issuer, expiry) at `POST /api/v1/auth/google` and returns the usual JWT. It links an existing account only when Google has verified the email, and creates password-less accounts otherwise. Without a client ID, the endpoint returns 404 and the button is hidden.
 
 ## Railway Deployment with Kafka
 
