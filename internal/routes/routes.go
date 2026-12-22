@@ -81,7 +81,10 @@ func SetupRoutes(
 	paymentService := services.NewPaymentService(cfg)
 	bookingService := services.NewBookingService(bookingRepo, cfg, expiryQueue, paymentService)
 
+	waitingRoom := services.NewWaitingRoomService(redisClient, eventService.GetEventByID)
+
 	bookingService.SetCacheInvalidator(eventService.InvalidateEventCache)
+	bookingService.SetEndPass(waitingRoom.EndPass)
 	kafkaProducer, err := kafka.NewProducer(cfg)
 	if err == nil && kafkaProducer.Enabled() {
 		bookingService.SetEventPublisher(services.NewKafkaEventPublisher(kafkaProducer))
@@ -94,6 +97,7 @@ func SetupRoutes(
 	eventHandler := handlers.NewEventHandler(eventService)
 	bookingHandler := handlers.NewBookingHandler(bookingService, bookingQueue, cfg.Razorpay)
 	waitlistHandler := handlers.NewWaitlistHandler(services.NewWaitlistService(repository.NewWaitlistRepository()))
+	waitingRoomHandler := handlers.NewWaitingRoomHandler(waitingRoom, eventService)
 	wsHandler := handlers.NewWebSocketHandler(hub)
 
 	authMiddleware := middleware.NewAuthMiddleware(cfg)
@@ -153,6 +157,9 @@ func SetupRoutes(
 		events.GET("/:id/waitlist", waitlistHandler.Status)
 		events.POST("/:id/waitlist", waitlistHandler.Join)
 		events.DELETE("/:id/waitlist", waitlistHandler.Leave)
+		events.POST("/:id/waiting-room", waitingRoomHandler.CheckIn)
+		events.DELETE("/:id/waiting-room", waitingRoomHandler.Leave)
+		events.PUT("/:id/waiting-room", authMiddleware.RequireAdmin(), waitingRoomHandler.SetSize)
 
 		bookings := protected.Group("/bookings")
 		admission := rateLimiter.EventAdmissionControl(
@@ -160,8 +167,9 @@ func SetupRoutes(
 			cfg.Booking.AdmissionClientLimit,
 			cfg.Booking.AdmissionWindow(),
 		)
-		bookings.POST("/reserve", admission, bookingHandler.ReserveSeat)
-		bookings.POST("/bulk-reserve", admission, bookingHandler.BulkReserve)
+		requirePass := middleware.RequirePass(waitingRoom.MayReserve)
+		bookings.POST("/reserve", admission, requirePass, bookingHandler.ReserveSeat)
+		bookings.POST("/bulk-reserve", admission, requirePass, bookingHandler.BulkReserve)
 		bookings.POST("/purchase", idempotencyMiddleware.IdempotencyKey(), bookingHandler.PurchaseBooking)
 		bookings.GET("/my-bookings", bookingHandler.GetMyBookings)
 		bookings.GET("/job/:job_id", bookingHandler.GetJobStatus)

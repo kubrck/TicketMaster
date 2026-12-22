@@ -86,60 +86,26 @@ func (rl *RateLimiter) EventAdmissionControl(maxEventRequests, maxClientRequests
 	}
 }
 
-func (rl *RateLimiter) VirtualWaitingRoom(maxRequests int, window time.Duration) gin.HandlerFunc {
+// RequirePass lets a reservation through only when it is the user's turn in the event's waiting
+// room. It runs before the request reaches Kafka or the database.
+func RequirePass(mayReserve func(ctx context.Context, userID, eventID uuid.UUID) bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		clientIP := c.ClientIP()
-
-		if rl.redis != nil {
-			allowed, err := rl.checkRedisRateLimit(c.Request.Context(), clientIP, maxRequests, window)
-			if err == nil {
-				if !allowed {
-					c.JSON(http.StatusTooManyRequests, gin.H{
-						"error":   "too many requests, please wait",
-						"message": "You are in the virtual waiting room. Please try again in a moment.",
-					})
-					c.Abort()
-					return
-				}
-				c.Next()
-				return
-			}
-		}
-
-		if !rl.limiter.Allow() {
-			c.JSON(http.StatusTooManyRequests, gin.H{
-				"error":   "too many requests, please wait",
-				"message": "You are in the virtual waiting room. Please try again in a moment.",
-			})
-			c.Abort()
+		eventID, err := readEventID(c)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid event_id"})
 			return
 		}
-
+		userID, err := GetUserID(c)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		if !mayReserve(c.Request.Context(), userID, eventID) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "it isn't your turn for this event, or your turn ran out: wait in line"})
+			return
+		}
 		c.Next()
 	}
-}
-
-func (rl *RateLimiter) checkRedisRateLimit(ctx context.Context, key string, maxRequests int, window time.Duration) (bool, error) {
-	redisKey := fmt.Sprintf("ratelimit:%s", key)
-	now := time.Now()
-	windowStart := now.Add(-window)
-	member := fmt.Sprintf("%d", now.UnixNano())
-
-	result, err := slidingWindowRateLimitScript.Run(
-		ctx,
-		rl.redis,
-		[]string{redisKey},
-		windowStart.Unix(),
-		now.Unix(),
-		member,
-		maxRequests,
-		int(window.Seconds()),
-	).Int()
-	if err != nil {
-		return false, err
-	}
-
-	return result == 1, nil
 }
 
 func (rl *RateLimiter) checkRedisEventAdmission(
@@ -266,27 +232,6 @@ func writeAdmissionRejected(c *gin.Context) {
 	})
 	c.Abort()
 }
-
-var slidingWindowRateLimitScript = redis.NewScript(`
-local key = KEYS[1]
-local window_start = ARGV[1]
-local now = ARGV[2]
-local member = ARGV[3]
-local max_requests = tonumber(ARGV[4])
-local ttl_seconds = tonumber(ARGV[5])
-
-redis.call("ZREMRANGEBYSCORE", key, "0", window_start)
-local count = redis.call("ZCOUNT", key, window_start, now)
-
-if count >= max_requests then
-	redis.call("EXPIRE", key, ttl_seconds)
-	return 0
-end
-
-redis.call("ZADD", key, now, member)
-redis.call("EXPIRE", key, ttl_seconds)
-return 1
-`)
 
 var fixedWindowRateLimitScript = redis.NewScript(`
 local key = KEYS[1]

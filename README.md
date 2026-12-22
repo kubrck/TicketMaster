@@ -35,6 +35,7 @@ A high-concurrency event ticketing system built with Go, PostgreSQL, and Redis.
 - Database transactions with row-level locking
 - Redis caching for event data
 - Rate limiting for high-traffic scenarios
+- **Waiting room** for busy events: an admin sets how many people may choose seats at once, and the rest wait in a first come, first served line in Redis with their live position. Try it with a simulated crowd: `JWT_SECRET=... go run ./loadtest/crowd -event <id> -people 200`
 - Waitlist for full events: first come, first served, 10 minutes to pay, then the next person
 
 ### Quick Start with Docker
@@ -110,7 +111,7 @@ The system uses PostgreSQL's `SELECT FOR UPDATE` with `NOWAIT` to prevent double
 
 **Database Read Replicas**: Set `DB_READ_URL` to send read queries (event pages, seat maps, my bookings) to a replica; writes always use the primary. Right after a user's own seat change, their seat reads go to the primary (read-your-writes). Without `DB_READ_URL`, everything uses the primary.
 
-**Event-Aware Admission Control**: Reservation requests are admitted by event ID using Redis-backed sliding windows. Configure with `BOOKING_ADMISSION_WINDOW_SEC`, `BOOKING_ADMISSION_EVENT_LIMIT`, and `BOOKING_ADMISSION_CLIENT_LIMIT`.
+**Event-Aware Admission Control**: Reservation requests are admitted by event ID using Redis-backed fixed windows. Configure with `BOOKING_ADMISSION_WINDOW_SEC`, `BOOKING_ADMISSION_EVENT_LIMIT`, and `BOOKING_ADMISSION_CLIENT_LIMIT`.
 
 ## Managed Kafka on Aiven's free tier
 

@@ -89,6 +89,8 @@ CREATE TABLE IF NOT EXISTS waitlist_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_waitlist_entries_order ON waitlist_entries(event_id, place);
 ALTER TABLE bookings ADD COLUMN IF NOT EXISTS from_waitlist BOOLEAN NOT NULL DEFAULT false;
+-- How many people may shop for the event at once; the others wait in line. 0 = no waiting room.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS waiting_room_size INTEGER NOT NULL DEFAULT 0;
 -- The database itself refuses a second active booking for a seat, whatever the application code does.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_one_active_per_seat ON bookings(seat_id) WHERE status IN ('reserved', 'purchased');
 -- Google sign-in: the account's stable Google ID (the token's sub). Google-only users have an empty password_hash, which never matches.

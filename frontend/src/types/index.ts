@@ -57,6 +57,7 @@ export interface Event {
   ticket_price: number;
   total_seats: number;
   available_seats: number;
+  waiting_room_size: number; // people who may shop at once; 0 = no waiting room
   created_at: string;
   updated_at: string;
 }
@@ -141,6 +142,14 @@ export interface WaitlistStatus {
   position: number;
   length: number;
   offer: { seat_number: string; expires_at: string } | null;
+}
+
+// A user's place in the line for a busy event (position 0 = let in), and when their turn ends
+export interface WaitingRoomStatus {
+  admitted: boolean;
+  expires_at: string | null;
+  position: number;
+  length: number;
 }
 
 // JobStatus is what we get when checking async job status

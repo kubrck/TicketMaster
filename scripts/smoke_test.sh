@@ -110,6 +110,19 @@ check "non-admin cannot create venue" "$(req -H "Authorization: Bearer $T1" -X P
 code=$(req -H "Authorization: Bearer $T2" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
 check "another user's same key is not replayed" "$([ "$code" != 200 ] && ! grep -q "$BOOKING" /tmp/smoke_body && echo ok)" ok
 check "bulk reserve over the 10-ticket limit refused" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/bulk-reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[$(seq -s, -f '"R2-S%g"' 1 11)]}")" 400
+
+# A waiting room for one: user2 waits until user1 has reserved
+room() { req -H "Authorization: Bearer $1" -X POST "$BASE/api/v1/events/$EVENT/waiting-room" >/dev/null; jq -c "$2" /tmp/smoke_body; }
+check "non-admin cannot set the waiting room" "$(req -H "Authorization: Bearer $T1" -X PUT "$BASE/api/v1/events/$EVENT/waiting-room" -d '{"size":1}')" 403
+check "admin turns the waiting room on" "$(req "${AUTH[@]}" -X PUT "$BASE/api/v1/events/$EVENT/waiting-room" -d '{"size":1}')" 200
+check "user1 is let in" "$(room "$T1" .admitted)" true
+check "user2 waits in line" "$(room "$T2" '[.admitted,.position,.length]')" "[false,1,1]"
+check "user2 can't reserve before their turn" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"R2-S10\"}")" 403
+code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"R2-S10\"}")
+check "user1 reserves" "$(settle "$code" "$T1" /tmp/smoke_body)" ok
+check "user2 is let in" "$(room "$T2" .admitted)" true
+check "admin turns the waiting room off" "$(req "${AUTH[@]}" -X PUT "$BASE/api/v1/events/$EVENT/waiting-room" -d '{"size":0}')" 200
+
 check "non-admin cannot delete event" "$(req -H "Authorization: Bearer $T1" -X DELETE "$BASE/api/v1/events/$EVENT")" 403
 check "delete event with a sale is refused" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/v1/events/$EVENT")" 409
 check "forced delete removes it" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/v1/events/$EVENT?force=true")" 204

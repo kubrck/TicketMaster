@@ -144,8 +144,8 @@ return 1
 | Access | Routes |
 |---|---|
 | **Public** | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/google`, `GET /api/v1/events`, `GET /api/v1/events/:id`, `GET /api/v1/events/:id/seats`, `GET /api/v1/ws`, `/health`, `/metrics`, `/docs`; `POST /api/v1/webhooks/razorpay` (no login: authenticated by Razorpay's signature) |
-| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/bulk-reserve`, `POST /api/v1/bookings/:id/payment`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id`, `GET`, `POST` and `DELETE /api/v1/events/:id/waitlist` |
-| **Admin** | `POST /api/v1/venues`, `GET /api/v1/venues`, `GET /api/v1/venues/:id`, `POST /api/v1/events`, **`DELETE /api/v1/events/:id`**, `GET /api/v1/admin/users`, `POST /api/v1/admin/users/:id/promote` and `/demote`, `GET /api/v1/admin/queue-metrics` |
+| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/bulk-reserve`, `POST /api/v1/bookings/:id/payment`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id`, `GET`, `POST` and `DELETE /api/v1/events/:id/waitlist`, `POST` and `DELETE /api/v1/events/:id/waiting-room` |
+| **Admin** | `POST /api/v1/venues`, `GET /api/v1/venues`, `GET /api/v1/venues/:id`, `POST /api/v1/events`, **`DELETE /api/v1/events/:id`**, `PUT /api/v1/events/:id/waiting-room`, `GET /api/v1/admin/users`, `POST /api/v1/admin/users/:id/promote` and `/demote`, `GET /api/v1/admin/queue-metrics` |
 
 **Versioning:** every endpoint lives under **`/api/v1`**. The old unversioned `/api/...` paths still work as a **deprecated alias**: same handlers, same rate-limit budgets, and responses carry `Deprecation: true` and `Link: </api/v1>; rel="successor-version"`. A breaking change would go in `/api/v2` while `/api/v1` keeps serving existing clients; once traffic to the old version stops, it's removed.
 
@@ -222,7 +222,9 @@ p.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, status)
 
 ### 5.5 Reserving a seat: `POST /api/v1/bookings/reserve`
 **Step 1, admission control** ([`rate_limiter.go`](internal/middleware/rate_limiter.go)). Redis counters per **event** (5000 per 60 s) and per **user** (10 per 60 s), shared with bulk-reserve. Over either limit, the request gets **429** *"This event is receiving high demand"*. This protects the database during a ticket drop. If Redis is down, in-memory counters are used instead.
-> The README says "sliding windows", but this endpoint uses **fixed-window counters** (Redis `INCR` with an expiry). A sliding-window script exists for an unused "virtual waiting room" middleware.
+> These are **fixed-window counters** (Redis `INCR` with an expiry), not sliding windows.
+
+If the event has a waiting room (§5.10), the request also needs a pass here, or it gets **403**. Both checks run before anything reaches Kafka or Postgres.
 
 **Step 2, one Postgres transaction** ([`booking_repository.go`](internal/repository/booking_repository.go)):
 ```sql
@@ -333,7 +335,27 @@ COMMIT;
 - **Rules:** one seat per person in line, any seat, and you can't join while holding unpaid seats (or letting them run out could hand you the same seat again). Once every seat is paid for, joining is refused, because paid tickets can't be cancelled.
 - The offer appears live on the event page and in My Tickets. There is no email yet.
 
-### 5.10 State machines
+### 5.10 The waiting room: `POST /api/v1/events/:id/waiting-room`
+The waitlist is for when the **seats** run out. The waiting room is for when too many **people** arrive at once: only N of them choose seats at a time, and the rest see their place in line instead of the seat map. An admin sets N per event on the admin page; 0 (the default) turns it off.
+
+[`waiting_room_service.go`](internal/services/waiting_room_service.go) keeps four Redis keys per event: `line` (sorted set, ordered by arrival number), `seen` (when each person last checked in), `inside` (who has a pass, and until when) and `next` (the arrival counter). The page checks in every 3 seconds, and one Lua script does everything at once:
+```
+drop passes that ran out  →  already inside? answer with the pass
+drop people not seen for 90 s  →  join the line if not in it yet
+people ahead of me < free places?  →  move me inside, with a pass for 5 minutes
+otherwise answer with my position
+```
+- **Never more than N inside:** Redis runs a script alone, so two people can't take the last place. Tested with 200 people arriving at once.
+- **Nobody is let in while away:** you are only ever let in by your own check-in, so a pass starts when you're there to use it, and someone who closed the page never gets one. The price: their place can stand empty for up to 90 seconds.
+- **The server enforces it:** `/reserve` and `/bulk-reserve` need a pass. The pass is a Redis entry for the logged-in user, not a token, so it can't be copied or shared. Paying needs no pass.
+- **Reserving ends the pass,** so the next person gets in without waiting out the 5 minutes. When a pass runs out unused, you go to the end of the line.
+- **If Redis is down, everyone is let in.** The waiting room protects the servers and keeps the sale fair; Postgres is what prevents double-booking.
+- **Why Redis, not Kafka:** a Kafka topic can't answer "what's my position?", and people can't leave the middle of it. A sorted set answers both in O(log n).
+- **Why polling, not WebSocket:** the check-in is also how the server knows you are still there.
+
+**Demo:** set the waiting room to 5 on the admin page, run `JWT_SECRET=... go run ./loadtest/crowd -event <id> -people 60`, then open the event: you are behind the crowd, and your number counts down.
+
+### 5.11 State machines
 ```
 Seat:     available ──reserve──► reserved ──purchase──► sold
               ▲                     │
@@ -383,7 +405,7 @@ if !exists || role != "admin" {
   ```
   So an event can never exist without its seats, and 500 seats take one round trip instead of 500 (§13.2).
 
-**3. Events:** a list of every event, each with a **Delete** button.
+**3. Events:** a list of every event, each with its **waiting room** size (§5.10) and a **Delete** button.
 - Click **Delete**, then **Confirm delete**. It's inline, with no browser pop-up.
 - `DELETE /api/v1/events/:id` has a guard so one click can't wipe customers' purchases:
   ```sql
@@ -456,7 +478,7 @@ Delete a user  → their bookings
 |---|---|
 | `users` | `email` (unique), `password_hash` (bcrypt; empty for Google-only accounts, which never matches), `full_name`, `role` (`user` / `admin`), `google_id` (unique, set by Google sign-in) |
 | `venues` | `name`, `address`, `capacity` |
-| `events` | `venue_id`, `title`, `description`, `event_date`, `ticket_price`, `total_seats`, `created_by` (`available_seats` is computed on read; the stored column is no longer used) |
+| `events` | `venue_id`, `title`, `description`, `event_date`, `ticket_price`, `total_seats`, `waiting_room_size` (0 = off), `created_by` (`available_seats` is computed on read; the stored column is no longer used) |
 | `seats` | `event_id`, `seat_number` (unique per event), `status` (`available` / `reserved` / `sold`), `reserved_until` |
 | `waitlist_entries` | `place` (the order), `event_id`, `user_id`; one row per person waiting, deleted when they are offered a seat |
 | `bookings` | `group_id` (seats reserved together), `from_waitlist`, `user_id`, `event_id`, `seat_id`, `status` (`reserved` / `purchased` / `cancelled` / `expired`), `total_amount`, `expires_at`, `purchased_at`, `payment_intent_id` (Razorpay order ID, or `sim_<id>` when simulated) |
@@ -468,6 +490,7 @@ Delete a user  → their bookings
 | `ratelimit:simple:<ip>` | 1000 requests/min per IP | 1 min |
 | `ratelimit:auth:<ip>`, `ratelimit:ws:<ip>` | 20 logins/sign-ups, 30 WebSocket connects per IP per min | 1 min |
 | admission counters (per event, per user) | Reservation admission control | 60 s |
+| `waitingroom:{<event>}:line`, `:seen`, `:inside`, `:next` | Waiting room: the line, last check-ins, passes, arrival counter | 1 h after the last check-in |
 | `idempotency:<user>:<key>` | Saved purchase response | 24 h |
 | `idempotency:lock:<user>:<key>` | In-progress lock | 30 s |
 | `reservation:expiry`, `reservation:expiry:inflight` | Expiry queue and leases (sorted sets) | Until released |
@@ -536,11 +559,12 @@ Delete a user  → their bookings
 
 | Test | What it proves | Run it |
 |---|---|---|
-| `scripts/smoke_test.sh` | **28 end-to-end checks (30 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
+| `scripts/smoke_test.sh` | **36 end-to-end checks (38 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **a waiting room for one (the second person waits, can't reserve, then gets in)**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
 | `TestReserveSeatConcurrentBuyers` | **50 goroutines race for one seat** against real Postgres. Checks exactly 1 winner, 49 clean rejections, 1 active booking, the right seats held and free, **1 seat left** (computed count), and exactly 1 live update. Passes under `-race`. | below |
 | `TestReserveSeatTicketLimit` | **One buyer fires 12 reservations at once**: exactly 10 succeed and 2 get the ticket-limit error. It caught a real bug in the first version (below). | below |
 | `TestDeleteEventProtectsSoldTickets` | An event with a sold ticket is refused without `force`, the purchase survives, the forced delete removes everything, and a second delete gets "not found" | below |
 | `waitlist_test.go` | **The line is respected**: 10 seats released at once with 15 people waiting, 10 joining late and 10 trying to grab the seats directly; the first 10 get exactly one each. Also: joining as the last hold ends, and **two events offering seats to the same people without a deadlock** | below |
+| `waiting_room_test.go` | **Never more inside than allowed**: 200 people arrive at once at a room for 10, and everyone gets a turn. Also: strict order, each way a place frees up, and everyone let in when Redis is down | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/services -run WaitingRoom` |
 | `booking_atomicity_test.go` | **Bulk reserve is all-or-nothing** (no rows and no live-map updates after a failure), **a delete waits for a purchase in progress** and is then refused, the database refuses a second active booking per seat, and a paid booking whose seat is gone is refunded once (fake store and gateway, no database needed) | below |
 | `TestIdempotencyKey` | Replay, 422 for a reused key with another body, retry allowed after a 4xx, blocked after a 5xx | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/middleware` |
 | Payments tests | A fake Razorpay server: paid and unpaid orders, an authorized payment captured once, bad keys, refunds made once and skipped when already refunded; the webhook refuses missing, wrong or tampered signatures; `TestCompletePaidPurchase` (real Postgres) covers paying after the hold ran out, with the seat still free or taken | `go test ./internal/...` |
@@ -659,6 +683,9 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 - Added the waitlist (§5.9). The README used to list a "virtual waiting room" that was never wired up; it now describes the waitlist.
 - **A deadlock its test caught:** the ticket limit used to lock the buyer's `users` row. Two events offering seats to the same waiting people in opposite order each held one row and waited for the other. **Fix:** an advisory lock per buyer *and* event.
 
+### 13.18 Waiting room (Dec 22)
+- Added the waiting room (§5.10), and removed an unused middleware of that name, which was only a rate limit per IP.
+
 ---
 
 ## 14. Still open: honest gaps
@@ -680,6 +707,7 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 | 13 | **Razorpay's bank window can close itself on a tiling window manager** | Seen on Hyprland in every browser: the test bank popup closes a fraction of a second after opening, unless it's floating. Fine on Windows and other desktops; on Hyprland use a floating workspace. |
 | 14 | **Local hold countdown is off on a non-UTC machine** | `bookings.expires_at` is `timestamp without time zone` and Go writes local time, so on an IST laptop My Tickets shows about 5 h 30 min too long. Production runs in UTC, so it's correct there. Fix: `timestamptz`. |
 | 15 | **Waitlist offers are only shown on the site** | Someone who isn't looking misses their 10 minutes and the seat moves on. Fix: email or push. |
+| 16 | **The waiting room is first come, first served, per account** | Someone with ten accounts gets ten places (see 6). Big ticket sites also shuffle everyone who arrived before the sale opened, so a fast connection is no advantage. The seat map API itself stays public: only reserving is blocked without a pass. |
 
 ---
 
@@ -705,6 +733,9 @@ Browsers can't set auth headers on WebSocket connections, and it only streams se
 
 **"What stops one person from grabbing every seat?"**
 A limit of 10 tickets per account per event, enforced inside the reservation transaction: lock that buyer and event (an advisory lock), count their active seats, then reserve. The lock and the count must be separate statements, because Postgres takes a statement's snapshot before it waits for the lock; my concurrency test caught exactly that. Admission control also caps each user at 10 reserve calls per minute. Next steps would be verified accounts and a queue.
+
+**"What happens when 10,000 people open the same event at once?"**
+The event's waiting room lets in N at a time; everyone else is in a first come, first served line in Redis and sees their position. One Lua script admits people, so it can never let in too many. Reserving without a pass gets 403 before it reaches Kafka or Postgres. If Redis fails, everyone gets in: the sale gets slower, but the row locks still prevent double-booking.
 
 **"How do you stop password guessing?"**
 bcrypt makes each guess slow, login returns the same error for a wrong email or a wrong password, and login/register are limited to 20 per IP per minute in Redis. The browser calls the API directly, so that limit is per visitor.

@@ -74,17 +74,14 @@ func (r *EventRepository) Create(event *models.Event) error {
 	return tx.Commit()
 }
 
-func (r *EventRepository) FindByID(id uuid.UUID) (*models.Event, error) {
-	query := `
-		SELECT 
-		id, venue_id, title, COALESCE(description, '') AS description, event_date, ticket_price, total_seats, (SELECT count(*) FROM seats s WHERE s.event_id = events.id AND s.status = 'available') AS available_seats, created_by, created_at, updated_at
-		FROM events
-		WHERE id = $1
-	`
+// available_seats is counted, not read from the stale stored column.
+const eventColumns = `id, venue_id, title, COALESCE(description, ''), event_date, ticket_price, total_seats,
+	(SELECT count(*) FROM seats s WHERE s.event_id = events.id AND s.status = 'available'),
+	waiting_room_size, created_by, created_at, updated_at`
 
+func scanEvent(scan func(dest ...any) error) (*models.Event, error) {
 	event := &models.Event{}
-	// Use read replica for read operations
-	err := database.GetReadDB().QueryRow(query, id).Scan(
+	err := scan(
 		&event.ID,
 		&event.VenueID,
 		&event.Title,
@@ -93,28 +90,27 @@ func (r *EventRepository) FindByID(id uuid.UUID) (*models.Event, error) {
 		&event.TicketPrice,
 		&event.TotalSeats,
 		&event.AvailableSeats,
+		&event.WaitingRoomSize,
 		&event.CreatedBy,
 		&event.CreatedAt,
 		&event.UpdatedAt,
 	)
-
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrEventNotFound
+	}
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, ErrEventNotFound
-		}
 		return nil, err
 	}
-
 	return event, nil
 }
 
+func (r *EventRepository) FindByID(id uuid.UUID) (*models.Event, error) {
+	// Use read replica for read operations
+	return scanEvent(database.GetReadDB().QueryRow(`SELECT `+eventColumns+` FROM events WHERE id = $1`, id).Scan)
+}
+
 func (r *EventRepository) ListAll() ([]*models.Event, error) {
-	query := `
-		SELECT id, venue_id, title, COALESCE(description, '') AS description, event_date, ticket_price, total_seats, (SELECT count(*) FROM seats s WHERE s.event_id = events.id AND s.status = 'available') AS available_seats, created_by, created_at, updated_at
-		FROM events
-		ORDER BY event_date ASC
-	`
-	rows, err := database.GetReadDB().Query(query)
+	rows, err := database.GetReadDB().Query(`SELECT ` + eventColumns + ` FROM events ORDER BY event_date ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -122,20 +118,7 @@ func (r *EventRepository) ListAll() ([]*models.Event, error) {
 
 	events := make([]*models.Event, 0) // [] in JSON, not null
 	for rows.Next() {
-		event := &models.Event{}
-		err := rows.Scan(
-			&event.ID,
-			&event.VenueID,
-			&event.Title,
-			&event.Description,
-			&event.EventDate,
-			&event.TicketPrice,
-			&event.TotalSeats,
-			&event.AvailableSeats,
-			&event.CreatedBy,
-			&event.CreatedAt,
-			&event.UpdatedAt,
-		)
+		event, err := scanEvent(rows.Scan)
 		if err != nil {
 			return nil, err
 		}
@@ -143,6 +126,11 @@ func (r *EventRepository) ListAll() ([]*models.Event, error) {
 	}
 
 	return events, rows.Err()
+}
+
+// SetWaitingRoomSize returns the changed event as the primary has it: the replica may lag behind.
+func (r *EventRepository) SetWaitingRoomSize(id uuid.UUID, size int) (*models.Event, error) {
+	return scanEvent(database.DB.QueryRow(`UPDATE events SET waiting_room_size = $2 WHERE id = $1 RETURNING `+eventColumns, id, size).Scan)
 }
 
 // Delete removes an event; its seats and bookings go with it (ON DELETE CASCADE).

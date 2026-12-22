@@ -3,7 +3,7 @@
  */
 
 import api from './api';
-import type { Event, SeatsResponse, Venue } from '@/types';
+import type { Event, SeatsResponse, Venue, WaitingRoomStatus } from '@/types';
 
 /**
  * Get all events
@@ -42,6 +42,15 @@ export async function getEventSeats(
   return response.data;
 }
 
+/** Join the line for a busy event, or keep your place in it: call it every few seconds. */
+export async function checkInWaitingRoom(eventId: string): Promise<WaitingRoomStatus> {
+  return (await api.post<WaitingRoomStatus>(`/events/${eventId}/waiting-room`)).data;
+}
+
+export async function leaveWaitingRoom(eventId: string): Promise<void> {
+  await api.delete(`/events/${eventId}/waiting-room`);
+}
+
 // Admin-only endpoints: the API answers 403 for non-admins, so the UI gate is just convenience.
 
 export async function getVenues(): Promise<Venue[]> {
@@ -59,6 +68,11 @@ export async function createEvent(
 ): Promise<Event> {
   const response = await api.post<Event>('/events', event);
   return response.data;
+}
+
+/** How many people may shop for the event at once; 0 turns its waiting room off. */
+export async function setWaitingRoomSize(id: string, size: number): Promise<Event> {
+  return (await api.put<Event>(`/events/${id}/waiting-room`, { size })).data;
 }
 
 // Without force the API answers 409 (status on the error) if tickets were sold.

@@ -131,6 +131,16 @@ func (s *EventService) DeleteEvent(ctx context.Context, id uuid.UUID, force bool
 	return 0, nil
 }
 
+// SetWaitingRoomSize limits how many people can shop for an event at once; 0 lifts the limit.
+func (s *EventService) SetWaitingRoomSize(ctx context.Context, id uuid.UUID, size int) (*models.Event, error) {
+	event, err := s.eventRepo.SetWaitingRoomSize(id, size)
+	if err != nil {
+		return nil, fmt.Errorf("set waiting room size: %w", err)
+	}
+	s.cacheEvent(ctx, event) // not just cleared: a lagging replica could put the old size back
+	return event, nil
+}
+
 // SeatsSummary contains aggregated counts of seats by status.
 type SeatsSummary struct {
 	Total     int `json:"total"`

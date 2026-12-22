@@ -5,7 +5,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getEvent, getEventSeats } from '@/services/events';
+import { checkInWaitingRoom, getEvent, getEventSeats, leaveWaitingRoom } from '@/services/events';
 import { WS_URL } from '@/services/api';
 import {
   MAX_TICKETS,
@@ -34,12 +34,26 @@ export function EventDetailPage() {
     queryKey: ['event', id],
     queryFn: () => getEvent(id!),
     enabled: !!id,
+    refetchInterval: 30000, // no live updates arrive while waiting in line
   });
+
+  // A busy event has a waiting room. Checking in keeps your place, and tells you when it's your turn.
+  const hasWaitingRoom = !!event && event.waiting_room_size > 0;
+  const { data: room, error: roomError } = useQuery({
+    queryKey: ['waitingRoom', id],
+    queryFn: () => checkInWaitingRoom(id!),
+    enabled: hasWaitingRoom && isAuthenticated,
+    refetchInterval: ({ state: { data } }) =>
+      data?.expires_at ? Math.max(3_000, new Date(data.expires_at).getTime() - Date.now()) : 3_000,
+    refetchIntervalInBackground: true, // or switching tabs would lose your place
+    gcTime: 0, // an old answer says nothing about your turn now
+  });
+  const mayShop = !!event && (!hasWaitingRoom || !!room?.admitted);
 
   const { data: seatsData, isLoading: seatsLoading } = useQuery({
     queryKey: ['seats', id],
     queryFn: () => getEventSeats(id!),
-    enabled: !!id,
+    enabled: mayShop,
     refetchInterval: 30000, // fallback only; live updates arrive over the WebSocket below
   });
 
@@ -58,7 +72,7 @@ export function EventDetailPage() {
   // Live seat map: the server pushes a seat_update whenever a seat on this event changes.
   // If the socket drops (e.g. the free server sleeps), reconnect with backoff: 1 s, 2 s, 4 s … 30 s.
   useEffect(() => {
-    if (!id) return;
+    if (!id || !mayShop) return;
     let ws: WebSocket;
     let retryTimer: ReturnType<typeof setTimeout>;
     let attempt = 0;
@@ -89,7 +103,7 @@ export function EventDetailPage() {
       clearTimeout(retryTimer);
       ws.close();
     };
-  }, [id, queryClient]);
+  }, [id, mayShop, queryClient]);
 
   const reserveMutation = useMutation({
     mutationFn: async () => {
@@ -114,12 +128,15 @@ export function EventDetailPage() {
       queryClient.invalidateQueries({ queryKey: ['seats', id] });
       navigate(`/my-bookings`);
     },
-    onError: (error) => {
-      // The seat may have just been taken; show the current map
+    onError: (error: Error & { status?: number }) => {
+      // The seat may have just been taken, or your turn in the waiting room ended: show the current state
       queryClient.invalidateQueries({ queryKey: ['seats', id] });
-      setReservationError(error instanceof Error ? error.message : 'Reservation failed');
+      queryClient.invalidateQueries({ queryKey: ['event', id] });
+      queryClient.invalidateQueries({ queryKey: ['waitingRoom', id] });
+      if (error.status !== 403) setReservationError(error.message || 'Reservation failed');
     },
   });
+  const turnEnded = reserveMutation.error?.status === 403; // refused without a pass for the waiting room
 
   const waitlistMutation = useMutation({
     mutationFn: (join: boolean) => (join ? joinWaitlist(id!) : leaveWaitlist(id!)),
@@ -129,6 +146,11 @@ export function EventDetailPage() {
       queryClient.invalidateQueries({ queryKey: ['seats', id] });
       return queryClient.invalidateQueries({ queryKey: ['waitlist', id] });
     },
+  });
+
+  const leaveMutation = useMutation({
+    mutationFn: () => leaveWaitingRoom(id!),
+    onSuccess: () => navigate('/events'),
   });
 
   const formatPrice = (price: number): string => {
@@ -172,7 +194,7 @@ export function EventDetailPage() {
     reserveMutation.mutate();
   };
 
-  if (eventLoading || seatsLoading) {
+  if (eventLoading || seatsLoading || (hasWaitingRoom && isAuthenticated && !room && !roomError)) {
     return (
       <div className={styles.container}>
         <p className={styles.status}>Loading event…</p>
@@ -246,6 +268,37 @@ export function EventDetailPage() {
         </dl>
       </header>
 
+      {!mayShop ? (
+        <section className={styles.waitingRoom} aria-labelledby="line-heading">
+          {!isAuthenticated ? (
+            <>
+              <h2 id="line-heading" className={styles.sectionTitle}>This event is busy</h2>
+              <p>People choose their seats a few at a time. Log in to join the line.</p>
+              <Button variant="secondary" size="lg" onClick={handleReserve}>Log in to join the line</Button>
+            </>
+          ) : (
+            <>
+              <h2 id="line-heading" className={styles.sectionTitle}>You’re in line</h2>
+              {turnEnded && <p className={styles.reservationError} role="alert">Your turn ran out before the seats were reserved.</p>}
+              {room ? (
+                <p className={styles.place} role="status">
+                  <strong>{room.position}</strong> of {room.length}
+                </p>
+              ) : (
+                <p role="alert">Couldn’t join the line. Trying again…</p>
+              )}
+              <p>
+                {event.waiting_room_size === 1 ? 'One person chooses' : `Up to ${event.waiting_room_size} people choose`} their
+                seats at a time. Keep this page open: the seat map appears when it’s your turn.
+              </p>
+              {event.available_seats === 0 && <p>Every seat is held or sold right now. Held seats can still come back.</p>}
+              <Button variant="ghost" onClick={() => leaveMutation.mutate()} isLoading={leaveMutation.isPending}>
+                Leave the line
+              </Button>
+            </>
+          )}
+        </section>
+      ) : (
       <div className={styles.content}>
         <section className={styles.seatSelection} aria-labelledby="seat-heading">
           <div className={styles.seatHead}>
@@ -333,6 +386,12 @@ export function EventDetailPage() {
                 </span>
               </div>
 
+              {room?.expires_at && (
+                <p className={styles.waitlistNote}>
+                  It’s your turn. Reserve by {new Date(room.expires_at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}, then the next person in line gets in.
+                </p>
+              )}
+
               {reservationError && (
                 <p className={styles.reservationError} role="alert">{reservationError}</p>
               )}
@@ -387,6 +446,7 @@ export function EventDetailPage() {
           </div>
         </aside>
       </div>
+      )}
     </div>
   );
 }

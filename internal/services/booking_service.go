@@ -83,6 +83,7 @@ type BookingService struct {
 	cacheInvalidator CacheInvalidator
 	paymentService   PaymentGateway
 	eventPublisher   BookingEventPublisher
+	endPass          func(ctx context.Context, userID, eventID uuid.UUID)
 }
 
 // NewBookingService creates a new BookingService instance.
@@ -107,6 +108,11 @@ func (s *BookingService) SetCacheInvalidator(invalidator CacheInvalidator) {
 
 func (s *BookingService) SetEventPublisher(publisher BookingEventPublisher) {
 	s.eventPublisher = publisher
+}
+
+// SetEndPass sets the function that gives up a buyer's waiting room pass once they hold their seats.
+func (s *BookingService) SetEndPass(endPass func(ctx context.Context, userID, eventID uuid.UUID)) {
+	s.endPass = endPass
 }
 
 func (s *BookingService) invalidateCache(ctx context.Context, eventID uuid.UUID) {
@@ -143,6 +149,9 @@ func (s *BookingService) reserve(ctx context.Context, userID, eventID uuid.UUID,
 		return nil, err // shown to the user as is
 	}
 	s.afterHeld(ctx, bookings)
+	if s.endPass != nil {
+		s.endPass(ctx, userID, eventID)
+	}
 	return bookings, nil
 }
 

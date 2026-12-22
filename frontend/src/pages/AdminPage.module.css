@@ -130,3 +130,8 @@
   display: flex;
   gap: 0.5rem;
 }
+
+.roomSize {
+  width: 5.5rem;
+  height: 2.25rem;
+}

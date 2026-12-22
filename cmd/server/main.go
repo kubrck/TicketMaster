@@ -85,6 +85,7 @@ func main() {
 		repository.NewBookingRepository(), cfg, expiryQueue, services.NewPaymentService(cfg),
 	)
 	bookingService.SetCacheInvalidator(eventService.InvalidateEventCache)
+	bookingService.SetEndPass(services.NewWaitingRoomService(redisClient, eventService.GetEventByID).EndPass)
 
 	go services.RunExpiredReservationCleanup(ctx, bookingService)
 	if releaseWorker, err := services.NewBatchReleaseWorker(bookingService, expiryQueue, cfg); err != nil {

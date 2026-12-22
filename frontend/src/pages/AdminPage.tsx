@@ -9,7 +9,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { createEvent, createVenue, deleteEvent, getEvents, getVenues } from '@/services/events';
+import { createEvent, createVenue, deleteEvent, getEvents, getVenues, setWaitingRoomSize } from '@/services/events';
 import { Button, Input, Card } from '@/components/ui';
 import type { Event } from '@/types';
 import inputStyles from '@/components/ui/Input.module.css';
@@ -163,6 +163,7 @@ export function AdminPage() {
           <Card.Title>3. Events</Card.Title>
           <Card.Description>
             Deleting removes the event with its seats and bookings. If tickets were sold, you’ll be asked again.
+            For a busy event, set how many people may choose seats at once: the others wait in line. 0 turns it off.
           </Card.Description>
         </Card.Header>
         <Card.Content>
@@ -200,6 +201,21 @@ function EventAdminRow({ event }: { event: Event }) {
     },
   });
 
+  const roomMutation = useMutation({
+    mutationFn: (size: number) => setWaitingRoomSize(event.id, size),
+    onSuccess: () => {
+      setMessage('');
+      queryClient.invalidateQueries({ queryKey: ['event', event.id] });
+      return queryClient.invalidateQueries({ queryKey: ['events'] });
+    },
+    onError: (err) => setMessage(err.message),
+  });
+
+  const handleRoomSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    roomMutation.mutate(Number(new FormData(e.currentTarget).get('size')));
+  };
+
   const cancel = () => { setStep('idle'); setMessage(''); };
 
   return (
@@ -209,9 +225,23 @@ function EventAdminRow({ event }: { event: Event }) {
         <p className={styles.eventMeta}>
           {new Date(event.event_date).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
           {' · '}{event.available_seats} of {event.total_seats} seats left
+          {event.waiting_room_size > 0 && ` · waiting room, ${event.waiting_room_size} at a time`}
         </p>
         {message && <p className={styles.rowError} role="alert">{message}</p>}
       </div>
+      <form className={styles.rowActions} onSubmit={handleRoomSubmit}>
+        <input
+          name="size"
+          type="number"
+          min={0}
+          max={10000}
+          required
+          defaultValue={event.waiting_room_size}
+          aria-label={`People choosing seats at once for ${event.title}, 0 for no waiting room`}
+          className={`${inputStyles.input} ${styles.roomSize}`}
+        />
+        <Button type="submit" variant="outline" size="sm" isLoading={roomMutation.isPending}>Set waiting room</Button>
+      </form>
       <div className={styles.rowActions}>
         {step === 'idle' && (
           <Button variant="outline" size="sm" onClick={() => setStep('confirm')}>Delete</Button>

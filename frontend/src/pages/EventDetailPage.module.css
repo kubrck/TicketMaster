@@ -98,6 +98,26 @@
 }
 
 /* ---------- Layout ---------- */
+.waitingRoom {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1rem;
+  max-width: 34rem;
+}
+
+.place {
+  font-family: var(--font-mono);
+  color: var(--ink-2);
+}
+
+.place strong {
+  font-family: var(--font-display);
+  font-size: 6rem;
+  line-height: 1;
+  color: var(--accent);
+}
+
 .content {
   display: grid;
   gap: 2rem;
