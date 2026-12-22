@@ -42,7 +42,7 @@ func NewEventHandler(eventService *services.EventService) *EventHandler {
 // @Security     BearerAuth
 // @Param        request body models.CreateEventRequest true "Event details"
 // @Success      201 {object} models.Event
-// @Failure      400 {object} map[string]string "Invalid request or venue not found"
+// @Failure      400 {object} map[string]string "Invalid request, venue not found, or more seats than the venue holds"
 // @Failure      401 {object} map[string]string "Unauthorized"
 // @Failure      403 {object} map[string]string "Forbidden - Admin only"
 // @Failure      500 {object} map[string]string "Internal server error"
@@ -64,6 +64,10 @@ func (h *EventHandler) CreateEvent(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, services.ErrVenueNotFound) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "venue not found"})
+			return
+		}
+		if errors.Is(err, services.ErrOverCapacity) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create event"})

@@ -76,6 +76,11 @@ CREATE INDEX IF NOT EXISTS idx_bookings_status ON bookings(status);
 CREATE INDEX IF NOT EXISTS idx_bookings_expires_at ON bookings(expires_at) WHERE status = 'reserved';
 
 ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_intent_id VARCHAR(255);
+-- Seats reserved together share a group: they are paid, cancelled and expired together. Older rows each get their own.
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS group_id UUID NOT NULL DEFAULT uuid_generate_v4();
+CREATE INDEX IF NOT EXISTS idx_bookings_group_id ON bookings(group_id);
+-- The database itself refuses a second active booking for a seat, whatever the application code does.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_one_active_per_seat ON bookings(seat_id) WHERE status IN ('reserved', 'purchased');
 -- Google sign-in: the account's stable Google ID (the token's sub). Google-only users have an empty password_hash, which never matches.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(255) UNIQUE;
 

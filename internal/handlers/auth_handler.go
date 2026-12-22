@@ -6,7 +6,6 @@ import (
 
 	"event-ticketing-system/internal/middleware"
 	"event-ticketing-system/internal/models"
-	"event-ticketing-system/internal/repository"
 	"event-ticketing-system/internal/services"
 
 	"github.com/gin-gonic/gin"
@@ -35,6 +34,7 @@ func NewAuthHandler(authService *services.AuthService) *AuthHandler {
 // @Success      201 {object} models.AuthResponse
 // @Failure      400 {object} map[string]string "Invalid request body"
 // @Failure      409 {object} map[string]string "User already exists"
+// @Failure      429 {object} map[string]string "Too many attempts from this IP"
 // @Failure      500 {object} map[string]string "Internal server error"
 // @Router       /auth/register [post]
 func (h *AuthHandler) Register(c *gin.Context) {
@@ -67,6 +67,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 // @Success      200 {object} models.AuthResponse
 // @Failure      400 {object} map[string]string "Invalid request body"
 // @Failure      401 {object} map[string]string "Invalid credentials"
+// @Failure      429 {object} map[string]string "Too many attempts from this IP"
 // @Failure      500 {object} map[string]string "Internal server error"
 // @Router       /auth/login [post]
 func (h *AuthHandler) Login(c *gin.Context) {
@@ -107,6 +108,7 @@ type GoogleLoginRequest struct {
 // @Failure      403 {object} map[string]string "Email not verified by Google"
 // @Failure      404 {object} map[string]string "Google sign-in not configured"
 // @Failure      409 {object} map[string]string "Account linked to another Google account"
+// @Failure      429 {object} map[string]string "Too many attempts from this IP"
 // @Failure      500 {object} map[string]string "Internal server error"
 // @Router       /auth/google [post]
 func (h *AuthHandler) GoogleLogin(c *gin.Context) {
@@ -128,7 +130,7 @@ func (h *AuthHandler) GoogleLogin(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "google has not verified this email"})
 	case errors.Is(err, services.ErrGoogleCannotLink):
 		c.JSON(http.StatusConflict, gin.H{"error": "an account with this email already exists; log in with its password"})
-	case errors.Is(err, repository.ErrOtherGoogleAccount):
+	case errors.Is(err, services.ErrOtherGoogleAccount):
 		c.JSON(http.StatusConflict, gin.H{"error": "this account is linked to a different google account"})
 	default:
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "google sign-in failed"})
@@ -156,7 +158,7 @@ func (h *AuthHandler) GetMe(c *gin.Context) {
 
 	user, err := h.authService.GetUserByID(c.Request.Context(), userID)
 	if err != nil {
-		if errors.Is(err, repository.ErrUserNotFound) {
+		if errors.Is(err, services.ErrUserNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 			return
 		}
@@ -236,7 +238,7 @@ func (h *AuthHandler) PromoteToAdmin(c *gin.Context) {
 		switch {
 		case errors.Is(err, services.ErrAlreadyAdmin):
 			c.JSON(http.StatusConflict, gin.H{"error": "user is already an admin"})
-		case errors.Is(err, repository.ErrUserNotFound):
+		case errors.Is(err, services.ErrUserNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to promote user"})
@@ -288,7 +290,7 @@ func (h *AuthHandler) DemoteToUser(c *gin.Context) {
 		switch {
 		case errors.Is(err, services.ErrAlreadyRegular):
 			c.JSON(http.StatusConflict, gin.H{"error": "user is already a regular user"})
-		case errors.Is(err, repository.ErrUserNotFound):
+		case errors.Is(err, services.ErrUserNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to demote user"})

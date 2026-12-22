@@ -52,6 +52,7 @@ check "create venue" "$(req "${AUTH[@]}" -X POST "$BASE/api/v1/venues" -d '{"nam
 VENUE=$(jq -r .id /tmp/smoke_body)
 check "create event" "$(req "${AUTH[@]}" -X POST "$BASE/api/v1/events" -d "{\"venue_id\":\"$VENUE\",\"title\":\"Smoke Test Concert\",\"event_date\":\"2027-06-01T19:00:00Z\",\"ticket_price\":49.99,\"total_seats\":20}")" 201
 EVENT=$(jq -r .id /tmp/smoke_body)
+check "event bigger than its venue refused" "$(req "${AUTH[@]}" -X POST "$BASE/api/v1/events" -d "{\"venue_id\":\"$VENUE\",\"title\":\"Too Big\",\"event_date\":\"2027-06-01T19:00:00Z\",\"ticket_price\":49.99,\"total_seats\":101}")" 400
 check "list events (public)" "$(req "$BASE/api/v1/events")" 200
 check "legacy /api alias still works" "$(req "$BASE/api/events")" 200
 check "event seats (public)" "$(req "$BASE/api/v1/events/$EVENT/seats")" 200

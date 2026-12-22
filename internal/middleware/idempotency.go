@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -55,11 +56,25 @@ func (m *IdempotencyMiddleware) IdempotencyKey() gin.HandlerFunc {
 		lockKey := fmt.Sprintf("%s%v:%s", idempotencyLockPrefix, userID, idempotencyKey)
 		lockAcquired := false
 
+		bodyBytes, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "unreadable body"})
+			return
+		}
+		c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		bodyHash := fmt.Sprintf("%x", sha256.Sum256(bodyBytes))
+
 		if m.redis != nil {
 			cachedResponse, err := m.redis.Get(c.Request.Context(), cacheKey).Result()
 			if err == nil {
 				var response CachedResponse
 				if err := json.Unmarshal([]byte(cachedResponse), &response); err == nil {
+					// Replaying the first answer would tell the client its new request succeeded.
+					// Responses saved before hashes were stored have none.
+					if response.BodyHash != "" && response.BodyHash != bodyHash {
+						c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{"error": "idempotency key was already used with a different request"})
+						return
+					}
 					c.Status(response.StatusCode)
 
 					for k, v := range response.Headers {
@@ -83,9 +98,6 @@ func (m *IdempotencyMiddleware) IdempotencyKey() gin.HandlerFunc {
 			}
 		}
 
-		bodyBytes, _ := io.ReadAll(c.Request.Body)
-		c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
 		responseWriter := &responseRecorder{
 			ResponseWriter: c.Writer,
 			body:           &bytes.Buffer{},
@@ -99,9 +111,14 @@ func (m *IdempotencyMiddleware) IdempotencyKey() gin.HandlerFunc {
 			return
 		}
 
+		releaseCtx := context.WithoutCancel(c.Request.Context())
+		if responseWriter.statusCode >= 400 && responseWriter.statusCode < 500 {
+			// Refused, so nothing happened: the client can fix the cause and reuse the key now.
+			_ = m.redis.Del(releaseCtx, lockKey).Err()
+			return
+		}
 		if responseWriter.statusCode < 200 || responseWriter.statusCode >= 300 {
-			// Keep the lock until TTL so client timeout/retry cannot run a duplicate operation
-			// while the original request may still be in flight.
+			// Unknown outcome: keep the lock until TTL so a retry can't run a duplicate operation.
 			return
 		}
 
@@ -109,6 +126,7 @@ func (m *IdempotencyMiddleware) IdempotencyKey() gin.HandlerFunc {
 			StatusCode: responseWriter.statusCode,
 			Headers:    make(map[string]string),
 			Body:       responseWriter.body.Bytes(),
+			BodyHash:   bodyHash,
 		}
 
 		for k, v := range c.Writer.Header() {
@@ -122,7 +140,6 @@ func (m *IdempotencyMiddleware) IdempotencyKey() gin.HandlerFunc {
 			return
 		}
 
-		releaseCtx := context.WithoutCancel(c.Request.Context())
 		if err := m.redis.Set(releaseCtx, cacheKey, data, idempotencyTTL).Err(); err != nil {
 			return
 		}
@@ -136,6 +153,7 @@ type CachedResponse struct {
 	StatusCode int               `json:"status_code"`
 	Headers    map[string]string `json:"headers"`
 	Body       []byte            `json:"body"`
+	BodyHash   string            `json:"body_hash"` // of the request
 }
 
 type responseRecorder struct {

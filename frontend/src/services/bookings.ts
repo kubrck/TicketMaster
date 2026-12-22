@@ -21,6 +21,16 @@ export async function reserveSeat(data: ReserveSeatRequest): Promise<ReserveResp
   return response.data;
 }
 
+/** Most seats one account can hold or buy per event; the server enforces it (MaxTicketsPerUser). */
+export const MAX_TICKETS = 10;
+
+/**
+ * Reserve several seats together: all of them or none. They are then paid as one.
+ */
+export async function reserveSeats(eventId: string, seatNumbers: string[]): Promise<void> {
+  await api.post('/bookings/bulk-reserve', { event_id: eventId, seat_numbers: seatNumbers });
+}
+
 /**
  * Check the status of a reservation job
  */
@@ -63,7 +73,7 @@ export async function startPayment(bookingId: string): Promise<StartPaymentRespo
 }
 
 /**
- * Record the purchase of a booking (after Razorpay took the payment). With the Kafka queue on,
+ * Record the purchase of a booking and the seats reserved with it (after Razorpay took the payment). With the Kafka queue on,
  * the server answers 202 with a job, so this waits for the job before resolving.
  * attemptKey: one per payment attempt, so a double submit replays the first response but a
  * new attempt after a failure is processed afresh (the server scopes keys to the user).
@@ -79,7 +89,7 @@ export async function purchaseBooking(data: PurchaseRequest, attemptKey: string)
 }
 
 /**
- * Cancel a booking
+ * Cancel a booking and the seats reserved with it
  */
 export async function cancelBooking(id: string): Promise<void> {
   await api.delete(`/bookings/${id}`);

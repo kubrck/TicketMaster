@@ -15,7 +15,7 @@ import (
 var (
 	ErrBookingNotFound    = errors.New("booking not found")
 	ErrNoAvailableSeats   = errors.New("no available seats")
-	ErrBookingNotReserved = errors.New("booking is not reserved")
+	ErrBookingNotReserved = errors.New("booking is not in reserved status")
 	ErrBookingExpired     = errors.New("booking has expired")
 	ErrTicketLimitReached = fmt.Errorf("ticket limit reached: at most %d tickets per event", MaxTicketsPerUser)
 )
@@ -27,7 +27,7 @@ const MaxTicketsPerUser = 10
 type BookingRepository struct{}
 
 const bookingSelectColumns = `
-	id, user_id, event_id, seat_id, status, total_amount,
+	id, group_id, user_id, event_id, seat_id, status, total_amount,
 	reserved_at, purchased_at, expires_at, created_at, updated_at, payment_intent_id`
 
 func NewBookingRepository() *BookingRepository {
@@ -48,47 +48,29 @@ func applyBookingNullables(
 	}
 }
 
-func (r *BookingRepository) Create(booking *models.Booking) error {
-	query := `
-		INSERT INTO 
-		bookings (id, user_id, event_id, seat_id, status, total_amount, reserved_at, expires_at, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING id, created_at, updated_at
-	`
-
-	booking.ID = uuid.New()
-	now := time.Now()
-	booking.CreatedAt = now
-	booking.UpdatedAt = now
-
-	err := database.DB.QueryRow(
-		query,
-		booking.ID,
-		booking.UserID,
-		booking.EventID,
-		booking.SeatID,
-		booking.Status,
-		booking.TotalAmount,
-		booking.ReservedAt,
-		booking.ExpiresAt,
-		booking.CreatedAt,
-		booking.UpdatedAt,
-	).Scan(&booking.ID, &booking.CreatedAt, &booking.UpdatedAt)
-
-	return err
+// CreateReservation holds one seat for a user.
+func (r *BookingRepository) CreateReservation(userID, eventID uuid.UUID, seatNumber string, expiresAt time.Time) (*models.Booking, error) {
+	bookings, err := r.CreateReservations(userID, eventID, []string{seatNumber}, expiresAt)
+	if err != nil {
+		return nil, err
+	}
+	return bookings[0], nil
 }
 
-func (r *BookingRepository) CreateReservation(userID, eventID uuid.UUID, seatNumber string, expiresAt time.Time) (*models.Booking, error) {
+// CreateReservations holds every requested seat or none: one transaction, so a seat that can't
+// be held rolls back the others before anyone else could see them as taken.
+func (r *BookingRepository) CreateReservations(userID, eventID uuid.UUID, seatNumbers []string, expiresAt time.Time) ([]*models.Booking, error) {
 	tx, err := database.DB.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	// Plain read, no lock: seats left is counted from the seats table, so reservations
-	// for different seats of the same event never wait on each other.
+	// KEY SHARE only conflicts with deleting the event (EventRepository.Delete), never with other
+	// reservations. The booking insert's foreign key takes the same lock anyway; taking it first
+	// keeps the lock order event -> seat, the same as a delete, so the two can't deadlock.
 	var ticketPrice float64
-	err = tx.QueryRow(`SELECT ticket_price FROM events WHERE id = $1`, eventID).Scan(&ticketPrice)
+	err = tx.QueryRow(`SELECT ticket_price FROM events WHERE id = $1 FOR KEY SHARE`, eventID).Scan(&ticketPrice)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrEventNotFound
@@ -111,54 +93,61 @@ func (r *BookingRepository) CreateReservation(userID, eventID uuid.UUID, seatNum
 	if err != nil {
 		return nil, err
 	}
-	if held >= MaxTicketsPerUser {
+	if held+len(seatNumbers) > MaxTicketsPerUser {
 		return nil, ErrTicketLimitReached
 	}
 
-	seat, err := reserveSeatTx(tx, eventID, seatNumber, expiresAt)
-	if err != nil {
-		return nil, err
-	}
+	groupID := uuid.New()
+	bookings := make([]*models.Booking, 0, len(seatNumbers))
+	for _, seatNumber := range seatNumbers {
+		seat, err := reserveSeatTx(tx, eventID, seatNumber, expiresAt)
+		if err != nil {
+			return nil, err
+		}
 
-	now := time.Now()
-	booking := &models.Booking{
-		ID:          uuid.New(),
-		UserID:      userID,
-		EventID:     eventID,
-		SeatID:      seat.ID,
-		Status:      models.BookingStatusReserved,
-		TotalAmount: ticketPrice,
-		ReservedAt:  now,
-		ExpiresAt:   expiresAt,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}
+		now := time.Now()
+		booking := &models.Booking{
+			ID:          uuid.New(),
+			GroupID:     groupID,
+			UserID:      userID,
+			EventID:     eventID,
+			SeatID:      seat.ID,
+			Status:      models.BookingStatusReserved,
+			TotalAmount: ticketPrice,
+			ReservedAt:  now,
+			ExpiresAt:   expiresAt,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
 
-	err = tx.QueryRow(`
-		INSERT INTO bookings (id, user_id, event_id, seat_id, status, total_amount, reserved_at, expires_at, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING id, created_at, updated_at
-	`,
-		booking.ID,
-		booking.UserID,
-		booking.EventID,
-		booking.SeatID,
-		booking.Status,
-		booking.TotalAmount,
-		booking.ReservedAt,
-		booking.ExpiresAt,
-		booking.CreatedAt,
-		booking.UpdatedAt,
-	).Scan(&booking.ID, &booking.CreatedAt, &booking.UpdatedAt)
-	if err != nil {
-		return nil, err
+		err = tx.QueryRow(`
+			INSERT INTO bookings (id, group_id, user_id, event_id, seat_id, status, total_amount, reserved_at, expires_at, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			RETURNING id, created_at, updated_at
+		`,
+			booking.ID,
+			booking.GroupID,
+			booking.UserID,
+			booking.EventID,
+			booking.SeatID,
+			booking.Status,
+			booking.TotalAmount,
+			booking.ReservedAt,
+			booking.ExpiresAt,
+			booking.CreatedAt,
+			booking.UpdatedAt,
+		).Scan(&booking.ID, &booking.CreatedAt, &booking.UpdatedAt)
+		if err != nil {
+			return nil, err
+		}
+		bookings = append(bookings, booking)
 	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 
-	return booking, nil
+	return bookings, nil
 }
 
 func (r *BookingRepository) FindByID(id uuid.UUID) (*models.Booking, error) {
@@ -174,6 +163,7 @@ func (r *BookingRepository) FindByID(id uuid.UUID) (*models.Booking, error) {
 
 	err := database.DB.QueryRow(query, id).Scan(
 		&booking.ID,
+		&booking.GroupID,
 		&booking.UserID,
 		&booking.EventID,
 		&booking.SeatID,
@@ -199,12 +189,12 @@ func (r *BookingRepository) FindByID(id uuid.UUID) (*models.Booking, error) {
 	return booking, nil
 }
 
-// SetPaymentIntentID stores the booking's payment reference (the Razorpay order ID) once.
+// SetPaymentIntentID stores the payment reference (the Razorpay order ID) of the booking's group once.
 func (r *BookingRepository) SetPaymentIntentID(id uuid.UUID, paymentIntentID string) (*models.Booking, error) {
 	result, err := database.DB.Exec(`
 		UPDATE bookings
 		SET payment_intent_id = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2
+		WHERE group_id = (SELECT group_id FROM bookings WHERE id = $2)
 		  AND status IN ($3, $4)
 		  AND (payment_intent_id IS NULL OR payment_intent_id = '')
 	`, paymentIntentID, id, models.BookingStatusReserved, models.BookingStatusPurchased)
@@ -233,7 +223,7 @@ func (r *BookingRepository) SetPaymentIntentID(id uuid.UUID, paymentIntentID str
 func (r *BookingRepository) FindByUserID(userID uuid.UUID) ([]*models.BookingWithDetails, error) {
 	query := `
 		SELECT 
-			b.id, b.user_id, b.event_id, b.seat_id, b.status, b.total_amount, 
+			b.id, b.group_id, b.user_id, b.event_id, b.seat_id, b.status, b.total_amount, 
 			b.reserved_at, b.purchased_at, b.expires_at, b.created_at, b.updated_at, b.payment_intent_id,
 			e.title as event_title, e.event_date,
 			s.seat_number, v.name as venue_name
@@ -250,7 +240,7 @@ func (r *BookingRepository) FindByUserID(userID uuid.UUID) ([]*models.BookingWit
 	}
 	defer rows.Close()
 
-	var bookings []*models.BookingWithDetails
+	bookings := make([]*models.BookingWithDetails, 0) // [] in JSON, not null
 	for rows.Next() {
 		booking := &models.BookingWithDetails{}
 		var purchasedAt sql.NullTime
@@ -258,6 +248,7 @@ func (r *BookingRepository) FindByUserID(userID uuid.UUID) ([]*models.BookingWit
 
 		err := rows.Scan(
 			&booking.ID,
+			&booking.GroupID,
 			&booking.UserID,
 			&booking.EventID,
 			&booking.SeatID,
@@ -286,281 +277,155 @@ func (r *BookingRepository) FindByUserID(userID uuid.UUID) ([]*models.BookingWit
 	return bookings, rows.Err()
 }
 
-func (r *BookingRepository) UpdateStatus(id uuid.UUID, status models.BookingStatus) error {
-	query := `
-		UPDATE bookings
-		SET status = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2
-	`
+// The methods below act on the whole group a booking belongs to and return all of it: every
+// booking in a group always has the same status, expiry and payment.
 
-	if status == models.BookingStatusPurchased {
-		query = `
-			UPDATE bookings
-			SET status = $1, purchased_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-			WHERE id = $2
-		`
-	}
-
-	_, err := database.DB.Exec(query, status, id)
-	return err
-}
-
-func (r *BookingRepository) CompletePurchase(id uuid.UUID) (*models.Booking, error) {
-	tx, err := database.DB.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	booking, err := findBookingForUpdateTx(tx, id)
-	if err != nil {
-		return nil, err
-	}
-
-	if booking.Status == models.BookingStatusPurchased {
-		if err := tx.Commit(); err != nil {
-			return nil, err
+// CompletePurchase marks a held group as bought. Repeating it changes nothing.
+func (r *BookingRepository) CompletePurchase(id uuid.UUID) ([]*models.Booking, error) {
+	return updateGroup(id, func(tx *sql.Tx, group []*models.Booking) error {
+		switch {
+		case group[0].Status == models.BookingStatusPurchased:
+			return nil
+		case group[0].Status != models.BookingStatusReserved:
+			return ErrBookingNotReserved
+		case time.Now().After(group[0].ExpiresAt):
+			return ErrBookingExpired
 		}
-		return booking, nil
-	}
-
-	if booking.Status != models.BookingStatusReserved {
-		return nil, ErrBookingNotReserved
-	}
-	if time.Now().After(booking.ExpiresAt) {
-		return nil, ErrBookingExpired
-	}
-
-	var purchasedAt time.Time
-	err = tx.QueryRow(`
-		UPDATE bookings
-		SET status = $1, purchased_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2 AND status = $3 AND expires_at > CURRENT_TIMESTAMP
-		RETURNING purchased_at, updated_at
-	`, models.BookingStatusPurchased, id, models.BookingStatusReserved).Scan(&purchasedAt, &booking.UpdatedAt)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, ErrBookingNotReserved
-		}
-		return nil, err
-	}
-
-	if _, err := tx.Exec(`
-		UPDATE seats
-		SET status = $1, reserved_at = NULL, reserved_until = NULL
-		WHERE id = $2
-	`, models.SeatStatusSold, booking.SeatID); err != nil {
-		return nil, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-
-	booking.Status = models.BookingStatusPurchased
-	booking.PurchasedAt = &purchasedAt
-	return booking, nil
+		return setGroupStatusTx(tx, group, models.BookingStatusPurchased, models.SeatStatusReserved, models.SeatStatusSold)
+	})
 }
 
 // CompletePaidPurchase records a purchase whose payment has already succeeded. Unlike
-// CompletePurchase it ignores the hold's expiry: money has been taken, so a booking that still
-// holds its seat keeps it, and a released one gets its seat back if nobody else took it.
-// ErrSeatNotAvailable means the seat is gone and the payment must be refunded.
-func (r *BookingRepository) CompletePaidPurchase(id uuid.UUID) (*models.Booking, error) {
+// CompletePurchase it ignores the hold's expiry: money has been taken, so a group that still
+// holds its seats keeps them, and a released one gets them back if all of them are still free.
+// ErrSeatNotAvailable means a seat is gone and the payment must be refunded.
+func (r *BookingRepository) CompletePaidPurchase(id uuid.UUID) ([]*models.Booking, error) {
+	return updateGroup(id, func(tx *sql.Tx, group []*models.Booking) error {
+		seatsWere := models.SeatStatusReserved
+		switch group[0].Status {
+		case models.BookingStatusPurchased:
+			return nil
+		case models.BookingStatusExpired, models.BookingStatusCancelled:
+			seatsWere = models.SeatStatusAvailable
+		}
+		return setGroupStatusTx(tx, group, models.BookingStatusPurchased, seatsWere, models.SeatStatusSold)
+	})
+}
+
+// ExtendReservation keeps a held group until extendUntil, or longer if it already lasts longer.
+func (r *BookingRepository) ExtendReservation(id uuid.UUID, extendUntil time.Time) ([]*models.Booking, error) {
+	return updateGroup(id, func(tx *sql.Tx, group []*models.Booking) error {
+		if group[0].Status != models.BookingStatusReserved {
+			return ErrBookingNotReserved
+		}
+		if time.Now().After(group[0].ExpiresAt) {
+			return ErrBookingExpired
+		}
+		if !extendUntil.After(group[0].ExpiresAt) {
+			return nil
+		}
+		if _, err := tx.Exec(`UPDATE bookings SET expires_at = $1 WHERE group_id = $2`, extendUntil, group[0].GroupID); err != nil {
+			return err
+		}
+		for _, booking := range group {
+			booking.ExpiresAt = extendUntil
+		}
+		_, err := tx.Exec(`
+			UPDATE seats SET reserved_until = $1
+			WHERE id IN (SELECT seat_id FROM bookings WHERE group_id = $2)
+		`, extendUntil, group[0].GroupID)
+		return err
+	})
+}
+
+// ReleaseExpiredReservation frees a held group's seats once its time is up.
+func (r *BookingRepository) ReleaseExpiredReservation(id uuid.UUID) ([]*models.Booking, error) {
+	return updateGroup(id, func(tx *sql.Tx, group []*models.Booking) error {
+		if group[0].Status != models.BookingStatusReserved || time.Now().Before(group[0].ExpiresAt) {
+			return ErrBookingNotReserved
+		}
+		return setGroupStatusTx(tx, group, models.BookingStatusExpired, models.SeatStatusReserved, models.SeatStatusAvailable)
+	})
+}
+
+// CancelReservation frees a held group's seats at the buyer's request.
+func (r *BookingRepository) CancelReservation(id uuid.UUID) ([]*models.Booking, error) {
+	return updateGroup(id, func(tx *sql.Tx, group []*models.Booking) error {
+		if group[0].Status != models.BookingStatusReserved {
+			return ErrBookingNotReserved
+		}
+		return setGroupStatusTx(tx, group, models.BookingStatusCancelled, models.SeatStatusReserved, models.SeatStatusAvailable)
+	})
+}
+
+// updateGroup locks a booking's whole group and runs change on it in one transaction.
+func updateGroup(id uuid.UUID, change func(*sql.Tx, []*models.Booking) error) ([]*models.Booking, error) {
 	tx, err := database.DB.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	booking, err := findBookingForUpdateTx(tx, id)
+	// Ordered, so two transactions locking the same bookings can't deadlock.
+	rows, err := tx.Query(`
+		SELECT `+bookingSelectColumns+`
+		FROM bookings
+		WHERE group_id = (SELECT group_id FROM bookings WHERE id = $1)
+		ORDER BY id
+		FOR UPDATE
+	`, id)
 	if err != nil {
 		return nil, err
 	}
-	switch booking.Status {
-	case models.BookingStatusPurchased:
-		return booking, tx.Commit()
-	case models.BookingStatusReserved:
-		// The seat is still held for this booking: release and status change happen together.
-	case models.BookingStatusExpired, models.BookingStatusCancelled:
-		seat, err := lockSeatByIDForUpdateTx(tx, booking.SeatID)
-		if err != nil {
-			return nil, err
-		}
-		if seat.Status != models.SeatStatusAvailable {
-			return nil, ErrSeatNotAvailable
-		}
-	default:
-		return nil, ErrBookingNotReserved
+	group, err := scanBookings(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(group) == 0 {
+		return nil, ErrBookingNotFound
+	}
+	if err := change(tx, group); err != nil {
+		return nil, err
+	}
+	return group, tx.Commit()
+}
+
+// setGroupStatusTx moves a locked group to status and its seats from one status to another.
+// If any seat isn't in the from status it changes nothing and returns ErrSeatNotAvailable.
+func setGroupStatusTx(tx *sql.Tx, group []*models.Booking, status models.BookingStatus, from, to models.SeatStatus) error {
+	result, err := tx.Exec(`
+		UPDATE seats
+		SET status = $1, reserved_at = NULL, reserved_until = NULL
+		WHERE id IN (SELECT seat_id FROM bookings WHERE group_id = $2) AND status = $3
+	`, to, group[0].GroupID, from)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != int64(len(group)) {
+		return ErrSeatNotAvailable
 	}
 
-	var purchasedAt time.Time
+	var purchasedAt sql.NullTime
+	var updatedAt time.Time
 	if err := tx.QueryRow(`
 		UPDATE bookings
-		SET status = $1, purchased_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2
+		SET status = $1, updated_at = CURRENT_TIMESTAMP,
+		    purchased_at = CASE WHEN $3 THEN CURRENT_TIMESTAMP ELSE purchased_at END
+		WHERE group_id = $2
 		RETURNING purchased_at, updated_at
-	`, models.BookingStatusPurchased, id).Scan(&purchasedAt, &booking.UpdatedAt); err != nil {
-		return nil, err
+	`, status, group[0].GroupID, status == models.BookingStatusPurchased).Scan(&purchasedAt, &updatedAt); err != nil {
+		return err
 	}
-	if _, err := tx.Exec(`
-		UPDATE seats
-		SET status = $1, reserved_at = NULL, reserved_until = NULL
-		WHERE id = $2
-	`, models.SeatStatusSold, booking.SeatID); err != nil {
-		return nil, err
+	for _, booking := range group {
+		booking.Status = status
+		booking.UpdatedAt = updatedAt
+		applyBookingNullables(booking, purchasedAt, sql.NullString{})
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-
-	booking.Status = models.BookingStatusPurchased
-	booking.PurchasedAt = &purchasedAt
-	return booking, nil
-}
-
-func (r *BookingRepository) ExtendReservation(id uuid.UUID, extendUntil time.Time) (*models.Booking, error) {
-	if !extendUntil.After(time.Now()) {
-		return nil, ErrBookingExpired
-	}
-
-	tx, err := database.DB.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	booking, err := findBookingForUpdateTx(tx, id)
-	if err != nil {
-		return nil, err
-	}
-	if booking.Status != models.BookingStatusReserved {
-		return nil, ErrBookingNotReserved
-	}
-	if time.Now().After(booking.ExpiresAt) {
-		return nil, ErrBookingExpired
-	}
-
-	seat, err := lockSeatByIDForUpdateTx(tx, booking.SeatID)
-	if err != nil {
-		return nil, err
-	}
-	if seat.EventID != booking.EventID {
-		return nil, ErrSeatNotAvailable
-	}
-	if seat.Status != models.SeatStatusReserved {
-		return nil, ErrSeatNotAvailable
-	}
-	if seat.ReservedUntil != nil && time.Now().After(*seat.ReservedUntil) {
-		return nil, ErrSeatNotAvailable
-	}
-
-	newExpiresAt := booking.ExpiresAt
-	if extendUntil.After(newExpiresAt) {
-		newExpiresAt = extendUntil
-	}
-	booking.ExpiresAt = newExpiresAt
-
-	result, err := tx.Exec(`
-		UPDATE bookings
-		SET expires_at = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2 AND status = $3 AND expires_at > CURRENT_TIMESTAMP
-	`, newExpiresAt, id, models.BookingStatusReserved)
-	if err != nil {
-		return nil, err
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if rowsAffected == 0 {
-		return nil, ErrBookingNotReserved
-	}
-
-	seatResult, err := tx.Exec(`
-		UPDATE seats
-		SET reserved_until = $1
-		WHERE id = $2 AND status = $3
-	`, newExpiresAt, booking.SeatID, models.SeatStatusReserved)
-	if err != nil {
-		return nil, err
-	}
-	seatRowsAffected, err := seatResult.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if seatRowsAffected == 0 {
-		return nil, ErrSeatNotAvailable
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-
-	return booking, nil
-}
-
-func (r *BookingRepository) ReleaseExpiredReservation(id uuid.UUID) (*models.Booking, error) {
-	return r.releaseReservation(id, models.BookingStatusExpired, true)
-}
-
-func (r *BookingRepository) CancelReservation(id uuid.UUID) (*models.Booking, error) {
-	return r.releaseReservation(id, models.BookingStatusCancelled, false)
-}
-
-func (r *BookingRepository) releaseReservation(id uuid.UUID, status models.BookingStatus, requireExpired bool) (*models.Booking, error) {
-	tx, err := database.DB.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	booking, err := findBookingForUpdateTx(tx, id)
-	if err != nil {
-		return nil, err
-	}
-	if booking.Status != models.BookingStatusReserved {
-		return nil, ErrBookingNotReserved
-	}
-	if requireExpired && time.Now().Before(booking.ExpiresAt) {
-		return nil, ErrBookingNotReserved
-	}
-
-	query := `
-		UPDATE bookings
-		SET status = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2 AND status = $3
-	`
-	if requireExpired {
-		query += ` AND expires_at <= CURRENT_TIMESTAMP`
-	}
-
-	result, err := tx.Exec(query, status, id, models.BookingStatusReserved)
-	if err != nil {
-		return nil, err
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if rowsAffected == 0 {
-		return nil, ErrBookingNotReserved
-	}
-
-	if _, err := tx.Exec(`
-		UPDATE seats
-		SET status = $1, reserved_at = NULL, reserved_until = NULL
-		WHERE id = $2
-	`, models.SeatStatusAvailable, booking.SeatID); err != nil {
-		return nil, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-
-	booking.Status = status
-	return booking, nil
+	return nil
 }
 
 func (r *BookingRepository) FindExpiredReservations() ([]*models.Booking, error) {
@@ -574,6 +439,10 @@ func (r *BookingRepository) FindExpiredReservations() ([]*models.Booking, error)
 	if err != nil {
 		return nil, err
 	}
+	return scanBookings(rows)
+}
+
+func scanBookings(rows *sql.Rows) ([]*models.Booking, error) {
 	defer rows.Close()
 
 	var bookings []*models.Booking
@@ -584,6 +453,7 @@ func (r *BookingRepository) FindExpiredReservations() ([]*models.Booking, error)
 
 		err := rows.Scan(
 			&booking.ID,
+			&booking.GroupID,
 			&booking.UserID,
 			&booking.EventID,
 			&booking.SeatID,
@@ -606,55 +476,6 @@ func (r *BookingRepository) FindExpiredReservations() ([]*models.Booking, error)
 	}
 
 	return bookings, rows.Err()
-}
-
-func (r *BookingRepository) eventExistsTx(tx *sql.Tx, eventID uuid.UUID) (bool, error) {
-	var exists bool
-	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM events WHERE id = $1)`, eventID).Scan(&exists)
-	return exists, err
-}
-
-func lockSeatByIDForUpdateTx(tx *sql.Tx, seatID uuid.UUID) (*models.Seat, error) {
-	seat := &models.Seat{}
-	var reservedAt, reservedUntilDB sql.NullTime
-	var rowNumber, section sql.NullString
-
-	err := tx.QueryRow(`
-		SELECT id, event_id, seat_number, row_number, section, status, reserved_at, reserved_until, created_at
-		FROM seats
-		WHERE id = $1
-		FOR UPDATE NOWAIT
-	`, seatID).Scan(
-		&seat.ID,
-		&seat.EventID,
-		&seat.SeatNumber,
-		&rowNumber,
-		&section,
-		&seat.Status,
-		&reservedAt,
-		&reservedUntilDB,
-		&seat.CreatedAt,
-	)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, ErrSeatNotFound
-		}
-		if isLockNotAvailable(err) {
-			return nil, ErrSeatAlreadyBooked
-		}
-		return nil, err
-	}
-
-	seat.RowNumber = rowNumber.String
-	seat.Section = section.String
-	if reservedAt.Valid {
-		seat.ReservedAt = &reservedAt.Time
-	}
-	if reservedUntilDB.Valid {
-		seat.ReservedUntil = &reservedUntilDB.Time
-	}
-
-	return seat, nil
 }
 
 func reserveSeatTx(tx *sql.Tx, eventID uuid.UUID, seatNumber string, reservedUntil time.Time) (*models.Seat, error) {
@@ -717,40 +538,4 @@ func reserveSeatTx(tx *sql.Tx, eventID uuid.UUID, seatNumber string, reservedUnt
 	seat.ReservedUntil = &reservedUntil
 
 	return seat, nil
-}
-
-func findBookingForUpdateTx(tx *sql.Tx, id uuid.UUID) (*models.Booking, error) {
-	booking := &models.Booking{}
-	var purchasedAt sql.NullTime
-	var paymentIntentID sql.NullString
-
-	err := tx.QueryRow(`
-		SELECT `+bookingSelectColumns+`
-		FROM bookings
-		WHERE id = $1
-		FOR UPDATE
-	`, id).Scan(
-		&booking.ID,
-		&booking.UserID,
-		&booking.EventID,
-		&booking.SeatID,
-		&booking.Status,
-		&booking.TotalAmount,
-		&booking.ReservedAt,
-		&purchasedAt,
-		&booking.ExpiresAt,
-		&booking.CreatedAt,
-		&booking.UpdatedAt,
-		&paymentIntentID,
-	)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, ErrBookingNotFound
-		}
-		return nil, err
-	}
-
-	applyBookingNullables(booking, purchasedAt, paymentIntentID)
-
-	return booking, nil
 }

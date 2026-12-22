@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"time"
 
 	"event-ticketing-system/internal/config"
@@ -30,6 +31,7 @@ var (
 const (
 	PaymentSucceeded = "succeeded"
 	PaymentPending   = "pending"
+	PaymentRefunded  = "refunded"
 )
 
 // PaymentResult describes a booking's payment. PaymentID is the Razorpay order ID, which the
@@ -64,23 +66,28 @@ func (s *PaymentService) IsEnabled() bool {
 	return s != nil && s.config.IsConfigured()
 }
 
-// PreparePaymentIntent creates the Razorpay order for a booking. Razorpay has no idempotency
+// PreparePaymentIntent creates one Razorpay order for all bookings of a group. Razorpay has no idempotency
 // keys, so a retry may create a second order; only the first one stored is ever shown to the
 // customer (SetPaymentIntentID keeps an existing ID), and an unpaid order costs nothing.
-func (s *PaymentService) PreparePaymentIntent(ctx context.Context, booking *models.Booking) (*PaymentResult, error) {
+func (s *PaymentService) PreparePaymentIntent(ctx context.Context, group []*models.Booking) (*PaymentResult, error) {
+	booking := group[0]
+	var amount int64
+	for _, b := range group {
+		amount += toCents(b.TotalAmount)
+	}
 	if !s.IsEnabled() {
-		return &PaymentResult{PaymentID: fmt.Sprintf("sim_%s", booking.ID), Status: PaymentSucceeded, Amount: toCents(booking.TotalAmount), Currency: "INR"}, nil
+		return &PaymentResult{PaymentID: fmt.Sprintf("sim_%s", booking.ID), Status: PaymentSucceeded, Amount: amount, Currency: "INR"}, nil
 	}
 	var order razorpayOrder
 	err := s.call(ctx, http.MethodPost, "/orders", map[string]interface{}{
-		"amount":   toCents(booking.TotalAmount),
+		"amount":   amount,
 		"currency": s.config.Currency,
 		"receipt":  booking.ID.String(),
 		"notes": map[string]string{
 			"booking_id": booking.ID.String(),
 			"user_id":    booking.UserID.String(),
 			"event_id":   booking.EventID.String(),
-			"seat_id":    booking.SeatID.String(),
+			"tickets":    strconv.Itoa(len(group)),
 		},
 	}, &order)
 	if err != nil {
@@ -101,7 +108,20 @@ func (s *PaymentService) GetPayment(ctx context.Context, orderID string) (*Payme
 		return nil, fmt.Errorf("%w: get order: %v", ErrPaymentFailed, err)
 	}
 	if order.Status == "paid" {
-		return order.result(), nil
+		// Razorpay keeps an order "paid" after its payment is refunded, so check that the money is
+		// still here; otherwise a refunded customer could claim the seats once they are free again.
+		payments, err := s.orderPayments(ctx, orderID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrPaymentFailed, err)
+		}
+		result := order.result()
+		result.Status = PaymentRefunded
+		for _, p := range payments {
+			if p.Status == "captured" && p.AmountRefunded < p.Amount {
+				result.Status = PaymentSucceeded
+			}
+		}
+		return result, nil
 	}
 	if order.Status == "attempted" {
 		payments, err := s.orderPayments(ctx, orderID)

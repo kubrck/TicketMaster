@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"log"
 	"net/http"
 
@@ -8,6 +9,7 @@ import (
 	"event-ticketing-system/internal/services"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // VenueHandler handles venue-related HTTP requests.
@@ -62,14 +64,26 @@ func (h *VenueHandler) CreateVenue(c *gin.Context) {
 // @Security     BearerAuth
 // @Param        id path string true "Venue ID" format(uuid)
 // @Success      200 {object} models.Venue
+// @Failure      400 {object} map[string]string "Invalid venue ID"
 // @Failure      401 {object} map[string]string "Unauthorized"
 // @Failure      404 {object} map[string]string "Venue not found"
+// @Failure      500 {object} map[string]string "Internal server error"
 // @Router       /venues/{id} [get]
 func (h *VenueHandler) GetVenue(c *gin.Context) {
-	id := c.Param("id")
-	venue, err := h.venueService.GetVenueByID(id)
+	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid venue ID"})
+		return
+	}
+
+	venue, err := h.venueService.GetVenueByID(id)
+	if errors.Is(err, services.ErrVenueNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "venue not found"})
+		return
+	}
+	if err != nil {
+		log.Printf("get venue: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get venue"})
 		return
 	}
 

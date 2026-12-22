@@ -23,9 +23,10 @@ const (
 
 // Sentinel errors for event service operations.
 var (
-	ErrEventNotFound = errors.New("event not found")
-	ErrVenueNotFound = errors.New("venue not found")
-	ErrEventHasSales = errors.New("event has sold tickets")
+	ErrEventNotFound = repository.ErrEventNotFound
+	ErrVenueNotFound = repository.ErrVenueNotFound
+	ErrEventHasSales = repository.ErrEventHasSales
+	ErrOverCapacity  = errors.New("more seats than the venue holds")
 )
 
 // EventService handles event-related business logic.
@@ -56,12 +57,15 @@ func NewEventService(
 
 // CreateEvent creates a new event with the specified details and generates seats.
 func (s *EventService) CreateEvent(ctx context.Context, req *models.CreateEventRequest, createdBy uuid.UUID) (*models.Event, error) {
-	_, err := s.venueRepo.FindByID(req.VenueID)
+	venue, err := s.venueRepo.FindByID(req.VenueID)
 	if err != nil {
 		if errors.Is(err, repository.ErrVenueNotFound) {
 			return nil, ErrVenueNotFound
 		}
 		return nil, fmt.Errorf("find venue: %w", err)
+	}
+	if req.TotalSeats > venue.Capacity {
+		return nil, fmt.Errorf("%w: %s holds %d", ErrOverCapacity, venue.Name, venue.Capacity)
 	}
 
 	event := &models.Event{

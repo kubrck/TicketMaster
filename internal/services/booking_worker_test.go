@@ -16,6 +16,7 @@ func TestIsPermanentBookingError(t *testing.T) {
 		{ErrSeatNotAvailable, true},
 		{fmt.Errorf("reserve: %w", ErrTicketLimit), true},
 		{repository.ErrEventNotFound, true},
+		{ErrSeatNotFound, true},
 		{ErrBookingExpired, true},
 		{ErrSeatBeingBooked, false},                     // lock contention: worth retrying
 		{errors.New("connection reset by peer"), false}, // database hiccup: worth retrying

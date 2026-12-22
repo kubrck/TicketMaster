@@ -54,8 +54,7 @@ func TestReserveSeatConcurrentBuyers(t *testing.T) {
 	buyerIDs, eventID := seedRaceEvent(t, database.DB, buyers)
 
 	svc := NewBookingService(
-		repository.NewBookingRepository(), repository.NewEventRepository(), repository.NewSeatRepository(),
-		cfg, nil, nil,
+		repository.NewBookingRepository(), cfg, nil, nil,
 	)
 	pub := &recordingPublisher{}
 	svc.SetEventPublisher(pub)
@@ -141,8 +140,7 @@ func TestReserveSeatTicketLimit(t *testing.T) {
 	}
 
 	svc := NewBookingService(
-		repository.NewBookingRepository(), repository.NewEventRepository(), repository.NewSeatRepository(),
-		cfg, nil, nil,
+		repository.NewBookingRepository(), cfg, nil, nil,
 	)
 	start := make(chan struct{})
 	results := make(chan error, len(seats))

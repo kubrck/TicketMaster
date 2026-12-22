@@ -16,7 +16,6 @@ import (
 	"event-ticketing-system/internal/middleware"
 	"event-ticketing-system/internal/models"
 	"event-ticketing-system/internal/queue"
-	"event-ticketing-system/internal/repository"
 	"event-ticketing-system/internal/services"
 
 	"github.com/gin-gonic/gin"
@@ -53,8 +52,8 @@ func NewBookingHandler(bookingService *services.BookingService, q *queue.Queue, 
 // @Success      202 {object} map[string]interface{} "Request accepted for async processing"
 // @Failure      400 {object} map[string]string "Invalid request"
 // @Failure      401 {object} map[string]string "Unauthorized"
-// @Failure      404 {object} map[string]string "Event not found"
-// @Failure      409 {object} map[string]string "Seat not available or already booked"
+// @Failure      404 {object} map[string]string "Event or seat not found"
+// @Failure      409 {object} map[string]string "Seat not available, or ticket limit reached"
 // @Failure      429 {object} map[string]string "Too many requests (rate limited)"
 // @Failure      500 {object} map[string]string "Internal server error"
 // @Router       /bookings/reserve [post]
@@ -89,7 +88,7 @@ func (h *BookingHandler) ReserveSeat(c *gin.Context) {
 
 	booking, err := h.bookingService.ReserveSeat(c.Request.Context(), userID, &req)
 	if err != nil {
-		h.handleReservationError(c, err)
+		writeBookingError(c, err, "reservation failed")
 		return
 	}
 
@@ -109,23 +108,53 @@ func (h *BookingHandler) enqueue(c *gin.Context, send func(context.Context) erro
 	return err
 }
 
-func (h *BookingHandler) handleReservationError(c *gin.Context, err error) {
-	switch {
-	case errors.Is(err, services.ErrSeatBeingBooked),
-		errors.Is(err, services.ErrSeatNotAvailable),
-		errors.Is(err, services.ErrNoAvailableSeats),
-		errors.Is(err, services.ErrTicketLimit):
-		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-	case errors.Is(err, repository.ErrEventNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
-	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "reservation failed"})
+// bookingErrors maps every expected booking error to its status, in one place so that the same
+// problem gets the same answer from every endpoint.
+var bookingErrors = []struct {
+	err    error
+	status int
+}{
+	{services.ErrNoSeatsRequested, http.StatusBadRequest},
+	{services.ErrTooManySeats, http.StatusBadRequest},
+	{services.ErrPaymentNotCompleted, http.StatusPaymentRequired},
+	{services.ErrBookingNotFound, http.StatusNotFound},
+	{services.ErrEventNotFound, http.StatusNotFound},
+	{services.ErrSeatNotFound, http.StatusNotFound},
+	// 409: the request is valid, but the seat's or booking's current state doesn't allow it.
+	{services.ErrSeatBeingBooked, http.StatusConflict},
+	{services.ErrSeatNotAvailable, http.StatusConflict},
+	{services.ErrNoAvailableSeats, http.StatusConflict},
+	{services.ErrTicketLimit, http.StatusConflict},
+	{services.ErrNotReserved, http.StatusConflict},
+	{services.ErrBookingExpired, http.StatusConflict},
+	{services.ErrOnlyReservedCancel, http.StatusConflict},
+	{services.ErrPaymentIntentMissing, http.StatusConflict},
+	{services.ErrPaidAfterExpiry, http.StatusConflict},
+}
+
+// writeBookingError answers with the status for err. Anything unexpected is logged and hidden
+// behind fallback, so database details never reach the client.
+func writeBookingError(c *gin.Context, err error, fallback string) {
+	if errors.Is(err, services.ErrUnauthorized) {
+		err = services.ErrBookingNotFound // someone else's booking: don't confirm that it exists
 	}
+	for _, known := range bookingErrors {
+		if errors.Is(err, known.err) {
+			c.JSON(known.status, gin.H{"error": known.err.Error()})
+			return
+		}
+	}
+	log.Printf("%s: %v", fallback, err)
+	if errors.Is(err, services.ErrPaymentFailed) {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "the payment provider could not be reached, try again"})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": fallback})
 }
 
 // PurchaseBooking godoc
 // @Summary      Purchase a booking
-// @Description  Records the purchase of a reserved booking once its Razorpay order is paid (simulated without Razorpay keys)
+// @Description  Records the purchase of a reserved booking, and every seat reserved with it, once its Razorpay order is paid (simulated without Razorpay keys)
 // @Tags         bookings
 // @Accept       json
 // @Produce      json
@@ -134,10 +163,13 @@ func (h *BookingHandler) handleReservationError(c *gin.Context, err error) {
 // @Param        request body models.PurchaseBookingRequest true "Purchase details"
 // @Success      200 {object} models.Booking "Purchase completed successfully"
 // @Success      202 {object} map[string]interface{} "Request accepted for async processing"
-// @Failure      400 {object} map[string]string "Booking expired or invalid status"
+// @Failure      400 {object} map[string]string "Invalid request"
 // @Failure      401 {object} map[string]string "Unauthorized"
-// @Failure      403 {object} map[string]string "Not authorized to purchase this booking"
-// @Failure      404 {object} map[string]string "Booking not found"
+// @Failure      402 {object} map[string]string "The Razorpay order has not been paid"
+// @Failure      404 {object} map[string]string "Booking not found, or not yours"
+// @Failure      409 {object} map[string]string "Booking expired or not reserved, or the idempotency key is in use by a request in progress"
+// @Failure      422 {object} map[string]string "Idempotency key already used with a different request body"
+// @Failure      502 {object} map[string]string "Payment provider unreachable"
 // @Failure      500 {object} map[string]string "Internal server error or payment failed"
 // @Router       /bookings/purchase [post]
 func (h *BookingHandler) PurchaseBooking(c *gin.Context) {
@@ -176,46 +208,25 @@ func (h *BookingHandler) PurchaseBooking(c *gin.Context) {
 
 	booking, err := h.bookingService.PurchaseBooking(c.Request.Context(), userID, req.BookingID)
 	if err != nil {
-		h.handlePurchaseError(c, err)
+		writeBookingError(c, err, "purchase failed")
 		return
 	}
 
 	c.JSON(http.StatusOK, booking)
 }
 
-func (h *BookingHandler) handlePurchaseError(c *gin.Context, err error) {
-	switch {
-	case errors.Is(err, services.ErrBookingExpired),
-		errors.Is(err, services.ErrNotReserved):
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrBookingNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": "booking not found"})
-	case errors.Is(err, services.ErrUnauthorized):
-		c.JSON(http.StatusForbidden, gin.H{"error": "unauthorized"})
-	case errors.Is(err, services.ErrPaymentNotCompleted):
-		c.JSON(http.StatusPaymentRequired, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrPaymentIntentMissing):
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrPaidAfterExpiry),
-		errors.Is(err, services.ErrSeatNotAvailable):
-		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrPaymentFailed):
-		c.JSON(http.StatusBadGateway, gin.H{"error": "the payment provider could not be reached, try again"})
-	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "purchase failed"})
-	}
-}
-
 // StartPayment godoc
 // @Summary      Start paying for a held seat
-// @Description  Returns the Razorpay order the browser's checkout pays, and extends the hold. Without Razorpay configured it returns simulated=true and the client calls /bookings/purchase directly.
+// @Description  Returns one Razorpay order for all seats reserved together, and extends the hold. Without Razorpay configured it returns simulated=true and the client calls /bookings/purchase directly.
 // @Tags         bookings
 // @Produce      json
 // @Security     BearerAuth
 // @Param        id path string true "Booking ID"
 // @Success      200 {object} map[string]interface{}
-// @Failure      400 {object} map[string]string
-// @Failure      404 {object} map[string]string
+// @Failure      400 {object} map[string]string "Invalid booking ID"
+// @Failure      404 {object} map[string]string "Booking not found, or not yours"
+// @Failure      409 {object} map[string]string "Booking expired or not reserved"
+// @Failure      502 {object} map[string]string "Payment provider unreachable"
 // @Router       /bookings/{id}/payment [post]
 func (h *BookingHandler) StartPayment(c *gin.Context) {
 	bookingID, err := uuid.Parse(c.Param("id"))
@@ -231,7 +242,7 @@ func (h *BookingHandler) StartPayment(c *gin.Context) {
 
 	payment, err := h.bookingService.StartPayment(c.Request.Context(), userID, bookingID)
 	if err != nil {
-		h.handlePurchaseError(c, err)
+		writeBookingError(c, err, "could not start the payment")
 		return
 	}
 	if !h.razorpay.IsConfigured() {
@@ -247,8 +258,17 @@ func (h *BookingHandler) StartPayment(c *gin.Context) {
 	})
 }
 
-// RazorpayWebhook records orders Razorpay reports as paid, for when the browser closed before
-// telling us. Razorpay retries anything but a 2xx, so only temporary failures get a 500.
+// RazorpayWebhook godoc
+// @Summary      Razorpay webhook (called by Razorpay)
+// @Description  Records orders Razorpay reports as paid, for when the browser closed before telling us. Razorpay retries anything but a 2xx, so only temporary failures get a 500.
+// @Tags         webhooks
+// @Accept       json
+// @Param        X-Razorpay-Signature header string true "Hex HMAC-SHA256 of the raw body"
+// @Success      200
+// @Failure      400 {object} map[string]string "Invalid signature or body"
+// @Failure      404 {object} map[string]string "Webhooks not configured"
+// @Failure      500
+// @Router       /webhooks/razorpay [post]
 func (h *BookingHandler) RazorpayWebhook(c *gin.Context) {
 	if h.razorpay.WebhookSecret == "" {
 		c.JSON(http.StatusNotFound, gin.H{"error": "razorpay webhooks are not configured"})
@@ -317,7 +337,7 @@ func validRazorpaySignature(body []byte, signature, secret string) bool {
 
 // BulkReserve godoc
 // @Summary      Reserve multiple seats
-// @Description  Reserves multiple seats for the authenticated user in a single operation
+// @Description  Reserves every requested seat in one transaction, or none of them. The bookings share a group_id and are paid, cancelled and expired together.
 // @Tags         bookings
 // @Accept       json
 // @Produce      json
@@ -326,7 +346,9 @@ func validRazorpaySignature(body []byte, signature, secret string) bool {
 // @Success      201 {object} map[string]interface{} "Bulk reservation completed"
 // @Failure      400 {object} map[string]string "Invalid request or too many seats"
 // @Failure      401 {object} map[string]string "Unauthorized"
-// @Failure      409 {object} map[string]string "Some seats not available"
+// @Failure      404 {object} map[string]string "Event or seat not found"
+// @Failure      409 {object} map[string]string "A seat is not available, or ticket limit reached"
+// @Failure      429 {object} map[string]string "Too many requests (rate limited)"
 // @Failure      500 {object} map[string]string "Internal server error"
 // @Router       /bookings/bulk-reserve [post]
 func (h *BookingHandler) BulkReserve(c *gin.Context) {
@@ -344,7 +366,7 @@ func (h *BookingHandler) BulkReserve(c *gin.Context) {
 
 	bookings, err := h.bookingService.BulkReserve(c.Request.Context(), userID, &req)
 	if err != nil {
-		h.handleBulkReserveError(c, err)
+		writeBookingError(c, err, "bulk reservation failed")
 		return
 	}
 
@@ -353,22 +375,6 @@ func (h *BookingHandler) BulkReserve(c *gin.Context) {
 		"count":    len(bookings),
 		"bookings": bookings,
 	})
-}
-
-func (h *BookingHandler) handleBulkReserveError(c *gin.Context, err error) {
-	switch {
-	case errors.Is(err, services.ErrNoSeatsRequested),
-		errors.Is(err, services.ErrTooManySeats),
-		errors.Is(err, repository.ErrEventNotFound),
-		errors.Is(err, services.ErrNoAvailableSeats):
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrSeatBeingBooked),
-		errors.Is(err, services.ErrSeatNotAvailable),
-		errors.Is(err, services.ErrTicketLimit):
-		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-	default: // don't echo database errors to the client
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "bulk reservation failed"})
-	}
 }
 
 // GetMyBookings godoc
@@ -400,17 +406,17 @@ func (h *BookingHandler) GetMyBookings(c *gin.Context) {
 
 // CancelBooking godoc
 // @Summary      Cancel a booking
-// @Description  Cancels a reserved booking and releases the seat
+// @Description  Cancels a reserved booking and every seat reserved with it, and releases the seats
 // @Tags         bookings
 // @Accept       json
 // @Produce      json
 // @Security     BearerAuth
 // @Param        id path string true "Booking ID" format(uuid)
 // @Success      200 {object} map[string]string "Booking cancelled successfully"
-// @Failure      400 {object} map[string]string "Invalid booking ID or cannot cancel"
+// @Failure      400 {object} map[string]string "Invalid booking ID"
 // @Failure      401 {object} map[string]string "Unauthorized"
-// @Failure      403 {object} map[string]string "Not authorized to cancel this booking"
-// @Failure      404 {object} map[string]string "Booking not found"
+// @Failure      404 {object} map[string]string "Booking not found, or not yours"
+// @Failure      409 {object} map[string]string "Only reserved bookings can be cancelled"
 // @Failure      500 {object} map[string]string "Internal server error"
 // @Router       /bookings/{id} [delete]
 func (h *BookingHandler) CancelBooking(c *gin.Context) {
@@ -427,16 +433,7 @@ func (h *BookingHandler) CancelBooking(c *gin.Context) {
 	}
 
 	if err := h.bookingService.CancelBooking(c.Request.Context(), userID, bookingID); err != nil {
-		switch {
-		case errors.Is(err, services.ErrBookingNotFound):
-			c.JSON(http.StatusNotFound, gin.H{"error": "booking not found"})
-		case errors.Is(err, services.ErrOnlyReservedCancel):
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		case errors.Is(err, services.ErrUnauthorized):
-			c.JSON(http.StatusForbidden, gin.H{"error": "unauthorized"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "cancellation failed"})
-		}
+		writeBookingError(c, err, "cancellation failed")
 		return
 	}
 
@@ -472,13 +469,7 @@ func (h *BookingHandler) GetBooking(c *gin.Context) {
 
 	booking, err := h.bookingService.GetBookingByID(userID, bookingID)
 	if err != nil {
-		switch {
-		case errors.Is(err, services.ErrBookingNotFound),
-			errors.Is(err, services.ErrUnauthorized):
-			c.JSON(http.StatusNotFound, gin.H{"error": "booking not found"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get booking"})
-		}
+		writeBookingError(c, err, "failed to get booking")
 		return
 	}
 
@@ -511,12 +502,18 @@ func (h *BookingHandler) GetJobStatus(c *gin.Context) {
 		return
 	}
 
-	status, err := h.queue.GetJobStatus(c.Request.Context(), jobID)
+	userID, err := middleware.GetUserID(c)
 	if err != nil {
-		if errors.Is(err, queue.ErrJobNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "job not found"})
-			return
-		}
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	status, err := h.queue.GetJobStatus(c.Request.Context(), jobID)
+	if errors.Is(err, queue.ErrJobNotFound) || (err == nil && status.UserID != userID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "job not found"})
+		return
+	}
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get job status"})
 		return
 	}

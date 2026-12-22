@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"event-ticketing-system/internal/config"
+	"event-ticketing-system/internal/models"
 )
 
 // fakeRazorpay serves canned order/payment replies and records the calls that move money.
@@ -50,9 +52,18 @@ func newTestPaymentService(t *testing.T, f *fakeRazorpay, secret string) *Paymen
 func TestRazorpayGetPayment(t *testing.T) {
 	ctx := context.Background()
 
-	paid := &fakeRazorpay{order: `{"id":"order_1","status":"paid","amount":49900,"currency":"INR"}`}
+	paid := &fakeRazorpay{
+		order:    `{"id":"order_1","status":"paid","amount":49900,"currency":"INR"}`,
+		payments: `{"items":[{"id":"pay_1","status":"captured","amount":49900}]}`,
+	}
 	if got, err := newTestPaymentService(t, paid, "secret").GetPayment(ctx, "order_1"); err != nil || got.Status != PaymentSucceeded {
 		t.Errorf("paid order: got %+v, %v", got, err)
+	}
+
+	// Razorpay still calls the order "paid" once its payment was refunded; we must not.
+	refunded := &fakeRazorpay{order: paid.order, payments: `{"items":[{"id":"pay_1","status":"refunded","amount":49900,"amount_refunded":49900}]}`}
+	if got, err := newTestPaymentService(t, refunded, "secret").GetPayment(ctx, "order_1"); err != nil || got.Status != PaymentRefunded {
+		t.Errorf("refunded order: got %+v, %v", got, err)
 	}
 
 	unpaid := &fakeRazorpay{order: `{"id":"order_1","status":"created","amount":49900,"currency":"INR"}`}
@@ -90,6 +101,24 @@ func TestRazorpayRefundPayment(t *testing.T) {
 	}
 	if len(f.calls) != 1 || f.calls[0] != "POST /payments/pay_1/refund" {
 		t.Errorf("calls %v, want one refund of pay_1", f.calls)
+	}
+}
+
+// One order charges for every seat reserved together.
+func TestRazorpayOrderCoversGroup(t *testing.T) {
+	var sent struct {
+		Amount int64 `json:"amount"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+		_, _ = w.Write([]byte(`{"id":"order_1","status":"created"}`))
+	}))
+	defer srv.Close()
+	s := newTestPaymentService(t, &fakeRazorpay{}, "secret")
+	s.baseURL = srv.URL
+	group := []*models.Booking{{TotalAmount: 19.99}, {TotalAmount: 19.99}, {TotalAmount: 19.99}}
+	if _, err := s.PreparePaymentIntent(context.Background(), group); err != nil || sent.Amount != 5997 {
+		t.Errorf("amount = %d, %v; want 5997", sent.Amount, err)
 	}
 }
 

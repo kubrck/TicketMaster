@@ -20,7 +20,13 @@ func NewWebSocketHandler(hub *websocket.Hub) *WebSocketHandler {
 	}
 }
 
-// HandleWebSocket upgrades HTTP connection to WebSocket.
+// HandleWebSocket godoc
+// @Summary      Live seat updates (WebSocket)
+// @Description  WebSocket for live seat maps (no login needed; open it with a WebSocket client, not Try it out). After connecting, send {"type":"subscribe","event_id":"<uuid>"}. The server then pushes {"type":"seat_update","event_id":...,"seat_id":...,"data":{"status":"reserved|sold|available"}} whenever a seat of that event changes.
+// @Tags         realtime
+// @Success      101 "Switching Protocols (WebSocket upgrade)"
+// @Failure      400 {object} map[string]string "Not a WebSocket request"
+// @Router       /ws [get]
 func (h *WebSocketHandler) HandleWebSocket(c *gin.Context) {
 	conn, err := h.hub.Upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {

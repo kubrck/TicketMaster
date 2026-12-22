@@ -7,7 +7,7 @@ import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getEvent, getEventSeats } from '@/services/events';
 import { WS_URL } from '@/services/api';
-import { reserveSeat, waitForJobCompletion } from '@/services/bookings';
+import { MAX_TICKETS, reserveSeat, reserveSeats, waitForJobCompletion } from '@/services/bookings';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui';
 import type { Seat, SeatStatusType } from '@/types';
@@ -19,7 +19,7 @@ export function EventDetailPage() {
   const queryClient = useQueryClient();
   const { isAuthenticated } = useAuth();
   
-  const [selectedSeat, setSelectedSeat] = useState<Seat | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [reservationError, setReservationError] = useState('');
 
   const { data: event, isLoading: eventLoading } = useQuery({
@@ -34,6 +34,11 @@ export function EventDetailPage() {
     enabled: !!id,
     refetchInterval: 30000, // fallback only; live updates arrive over the WebSocket below
   });
+
+  // Read from the live map, so a seat someone else takes drops out of the selection
+  const selectedSeats = (seatsData?.seats ?? []).filter(
+    (seat) => seat.status === 'available' && selectedIds.includes(seat.id)
+  );
 
   // Live seat map: the server pushes a seat_update whenever a seat on this event changes.
   // If the socket drops (e.g. the free server sleeps), reconnect with backoff: 1 s, 2 s, 4 s … 30 s.
@@ -72,11 +77,12 @@ export function EventDetailPage() {
 
   const reserveMutation = useMutation({
     mutationFn: async () => {
-      if (!selectedSeat || !id) throw new Error('No seat selected');
-      
+      if (selectedSeats.length === 0 || !id) throw new Error('No seat selected');
+      if (selectedSeats.length > 1) return reserveSeats(id, selectedSeats.map((seat) => seat.seat_number));
+
       const response = await reserveSeat({
         event_id: id,
-        seat_number: selectedSeat.seat_number,
+        seat_number: selectedSeats[0].seat_number,
       });
       
       // Without a queue the backend books synchronously and returns the booking
@@ -84,7 +90,7 @@ export function EventDetailPage() {
 
       const jobResult = await waitForJobCompletion(response.job_id);
 
-      if (jobResult.status === 'failed') {
+      if (jobResult.status !== 'completed') {
         throw new Error(jobResult.error || 'Reservation failed');
       }
     },
@@ -121,8 +127,15 @@ export function EventDetailPage() {
 
   const handleSeatClick = (seat: Seat) => {
     if (seat.status !== 'available') return;
-    setSelectedSeat(seat.id === selectedSeat?.id ? null : seat);
     setReservationError('');
+    const ids = selectedSeats.map((s) => s.id);
+    if (ids.includes(seat.id)) {
+      setSelectedIds(ids.filter((selectedId) => selectedId !== seat.id));
+    } else if (ids.length < MAX_TICKETS) {
+      setSelectedIds([...ids, seat.id]);
+    } else {
+      setReservationError(`You can choose up to ${MAX_TICKETS} seats.`);
+    }
   };
 
   const handleReserve = () => {
@@ -205,7 +218,7 @@ export function EventDetailPage() {
       <div className={styles.content}>
         <section className={styles.seatSelection} aria-labelledby="seat-heading">
           <div className={styles.seatHead}>
-            <h2 id="seat-heading" className={styles.sectionTitle}>Choose a seat</h2>
+            <h2 id="seat-heading" className={styles.sectionTitle}>Choose your seats</h2>
             <ul className={styles.legend}>
               <li><span className={`${styles.legendSwatch} ${styles.seatAvailable}`} />Available</li>
               <li><span className={`${styles.legendSwatch} ${styles.seatSelected}`} />Selected</li>
@@ -227,7 +240,7 @@ export function EventDetailPage() {
                       {rows[row]
                         .sort((a, b) => byNumber(a.seat_number, b.seat_number))
                         .map((seat) => {
-                          const selected = selectedSeat?.id === seat.id;
+                          const selected = selectedSeats.includes(seat);
                           return (
                             <button
                               key={seat.id}
@@ -255,7 +268,7 @@ export function EventDetailPage() {
         <aside className={styles.sidebar}>
           <div className={styles.summary}>
             <div className={styles.summaryMain}>
-              <p className={styles.summaryLabel}>Your ticket</p>
+              <p className={styles.summaryLabel}>{selectedSeats.length > 1 ? 'Your tickets' : 'Your ticket'}</p>
               <h2 className={styles.summaryTitle}>{event.title}</h2>
               <dl className={styles.summaryList}>
                 <div className={styles.summaryItem}>
@@ -267,15 +280,15 @@ export function EventDetailPage() {
                   <dd>{timeText}</dd>
                 </div>
                 <div className={styles.summaryItem}>
-                  <dt>Seat</dt>
-                  <dd className={selectedSeat ? styles.summarySeat : styles.summaryEmpty}>
-                    {selectedSeat ? selectedSeat.seat_number : 'Not chosen'}
+                  <dt>{selectedSeats.length > 1 ? 'Seats' : 'Seat'}</dt>
+                  <dd className={selectedSeats.length > 0 ? styles.summarySeat : styles.summaryEmpty}>
+                    {selectedSeats.map((seat) => seat.seat_number).sort(byNumber).join(', ') || 'Not chosen'}
                   </dd>
                 </div>
-                {selectedSeat && (
+                {selectedSeats.length > 0 && (
                   <div className={styles.summaryItem}>
                     <dt>Section</dt>
-                    <dd>{selectedSeat.section || 'General'}</dd>
+                    <dd>{[...new Set(selectedSeats.map((seat) => seat.section || 'General'))].join(', ')}</dd>
                   </div>
                 )}
               </dl>
@@ -283,9 +296,9 @@ export function EventDetailPage() {
 
             <div className={styles.summaryStub}>
               <div className={styles.totalRow}>
-                <span>Total</span>
+                <span>{selectedSeats.length > 1 ? `Total · ${selectedSeats.length} tickets` : 'Total'}</span>
                 <span className={styles.totalPrice}>
-                  {formatPrice(selectedSeat ? event.ticket_price : 0)}
+                  {formatPrice(event.ticket_price * selectedSeats.length)}
                 </span>
               </div>
 
@@ -298,16 +311,18 @@ export function EventDetailPage() {
                 size="lg"
                 className={styles.reserveButton}
                 onClick={handleReserve}
-                disabled={(isAuthenticated && !selectedSeat) || reserveMutation.isPending}
+                disabled={(isAuthenticated && selectedSeats.length === 0) || reserveMutation.isPending}
                 isLoading={reserveMutation.isPending}
               >
                 {!isAuthenticated
                   ? 'Log in to reserve'
-                  : selectedSeat
-                    ? 'Reserve this seat'
-                    : 'Choose a seat first'}
+                  : selectedSeats.length > 1
+                    ? `Reserve ${selectedSeats.length} seats`
+                    : selectedSeats.length === 1
+                      ? 'Reserve this seat'
+                      : 'Choose a seat first'}
               </Button>
-              <p className={styles.holdNote}>Held for you for 10 minutes once reserved.</p>
+              <p className={styles.holdNote}>Up to {MAX_TICKETS} per person. Held for 10 minutes once reserved.</p>
             </div>
           </div>
         </aside>

@@ -70,6 +70,7 @@ type PurchaseJob struct {
 
 type JobStatus struct {
 	JobID     uuid.UUID  `json:"job_id"`
+	UserID    uuid.UUID  `json:"user_id"` // who may read it
 	Status    string     `json:"status"`
 	BookingID *uuid.UUID `json:"booking_id,omitempty"`
 	Attempt   int        `json:"attempt,omitempty"`
@@ -245,7 +246,7 @@ func (q *Queue) EnqueueBookingJob(ctx context.Context, job *BookingJob) error {
 	job.Attempt = 0
 	job.CreatedAt = time.Now().UTC()
 
-	status := JobStatus{JobID: job.ID, Status: JobStatusPending, Attempt: 0, CreatedAt: job.CreatedAt, UpdatedAt: job.CreatedAt}
+	status := JobStatus{JobID: job.ID, UserID: job.UserID, Status: JobStatusPending, Attempt: 0, CreatedAt: job.CreatedAt, UpdatedAt: job.CreatedAt}
 	if err := q.setJobStatus(ctx, &status); err != nil {
 		return fmt.Errorf("set initial booking job status: %w", err)
 	}
@@ -272,7 +273,7 @@ func (q *Queue) EnqueuePurchaseJob(ctx context.Context, job *PurchaseJob) error 
 	job.Attempt = 0
 	job.CreatedAt = time.Now().UTC()
 
-	status := JobStatus{JobID: job.ID, Status: JobStatusPending, BookingID: &job.BookingID, Attempt: 0, CreatedAt: job.CreatedAt, UpdatedAt: job.CreatedAt}
+	status := JobStatus{JobID: job.ID, UserID: job.UserID, Status: JobStatusPending, BookingID: &job.BookingID, Attempt: 0, CreatedAt: job.CreatedAt, UpdatedAt: job.CreatedAt}
 	if err := q.setJobStatus(ctx, &status); err != nil {
 		return fmt.Errorf("set initial purchase job status: %w", err)
 	}
@@ -493,13 +494,13 @@ func (q *Queue) IsJobFinished(ctx context.Context, jobID uuid.UUID) bool {
 	return err == nil && (s.Status == JobStatusCompleted || s.Status == JobStatusFailed || s.Status == JobStatusDeadLetter)
 }
 
-func (q *Queue) CompleteJob(ctx context.Context, jobID, bookingID uuid.UUID) error {
-	status := &JobStatus{JobID: jobID, Status: JobStatusCompleted, BookingID: &bookingID}
+func (q *Queue) CompleteJob(ctx context.Context, jobID, userID, bookingID uuid.UUID) error {
+	status := &JobStatus{JobID: jobID, UserID: userID, Status: JobStatusCompleted, BookingID: &bookingID}
 	return q.setJobStatus(ctx, status)
 }
 
-func (q *Queue) FailJob(ctx context.Context, jobID uuid.UUID, errMsg string) error {
-	status := &JobStatus{JobID: jobID, Status: JobStatusFailed, Error: errMsg}
+func (q *Queue) FailJob(ctx context.Context, jobID, userID uuid.UUID, errMsg string) error {
+	status := &JobStatus{JobID: jobID, UserID: userID, Status: JobStatusFailed, Error: errMsg}
 	return q.setJobStatus(ctx, status)
 }
 
@@ -509,7 +510,7 @@ func (q *Queue) HandleBookingJobFailure(ctx context.Context, job *BookingJob, er
 	}
 	if job.Attempt < q.maxRetries {
 		job.Attempt++
-		status := &JobStatus{JobID: job.ID, Status: JobStatusRetrying, Attempt: job.Attempt, Error: errMsg}
+		status := &JobStatus{JobID: job.ID, UserID: job.UserID, Status: JobStatusRetrying, Attempt: job.Attempt, Error: errMsg}
 		if err := q.setJobStatus(ctx, status); err != nil {
 			return err
 		}
@@ -524,7 +525,7 @@ func (q *Queue) HandleBookingJobFailure(ctx context.Context, job *BookingJob, er
 		return nil
 	}
 
-	status := &JobStatus{JobID: job.ID, Status: JobStatusDeadLetter, Attempt: job.Attempt, Error: errMsg}
+	status := &JobStatus{JobID: job.ID, UserID: job.UserID, Status: JobStatusDeadLetter, Attempt: job.Attempt, Error: errMsg}
 	if err := q.setJobStatus(ctx, status); err != nil {
 		return err
 	}
@@ -545,7 +546,7 @@ func (q *Queue) HandlePurchaseJobFailure(ctx context.Context, job *PurchaseJob, 
 	}
 	if job.Attempt < q.maxRetries {
 		job.Attempt++
-		status := &JobStatus{JobID: job.ID, Status: JobStatusRetrying, Attempt: job.Attempt, Error: errMsg}
+		status := &JobStatus{JobID: job.ID, UserID: job.UserID, Status: JobStatusRetrying, Attempt: job.Attempt, Error: errMsg}
 		if err := q.setJobStatus(ctx, status); err != nil {
 			return err
 		}
@@ -560,7 +561,7 @@ func (q *Queue) HandlePurchaseJobFailure(ctx context.Context, job *PurchaseJob, 
 		return nil
 	}
 
-	status := &JobStatus{JobID: job.ID, Status: JobStatusDeadLetter, Attempt: job.Attempt, Error: errMsg}
+	status := &JobStatus{JobID: job.ID, UserID: job.UserID, Status: JobStatusDeadLetter, Attempt: job.Attempt, Error: errMsg}
 	if err := q.setJobStatus(ctx, status); err != nil {
 		return err
 	}

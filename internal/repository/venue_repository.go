@@ -101,7 +101,7 @@ func (r *VenueRepository) ListAll() ([]*models.Venue, error) {
 	}
 	defer rows.Close()
 
-	var venues []*models.Venue
+	venues := make([]*models.Venue, 0) // [] in JSON, not null
 	for rows.Next() {
 		venue := &models.Venue{}
 		var seatLayoutJSON []byte

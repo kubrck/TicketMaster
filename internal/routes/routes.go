@@ -79,7 +79,7 @@ func SetupRoutes(
 	venueService := services.NewVenueService(venueRepo)
 	eventService := services.NewEventService(eventRepo, venueRepo, seatRepo, redisClient, cfg)
 	paymentService := services.NewPaymentService(cfg)
-	bookingService := services.NewBookingService(bookingRepo, eventRepo, seatRepo, cfg, expiryQueue, paymentService)
+	bookingService := services.NewBookingService(bookingRepo, cfg, expiryQueue, paymentService)
 
 	bookingService.SetCacheInvalidator(eventService.InvalidateEventCache)
 	kafkaProducer, err := kafka.NewProducer(cfg)

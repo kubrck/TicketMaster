@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"strings"
-	"sync"
 	"time"
 
 	"event-ticketing-system/internal/config"
@@ -21,24 +20,25 @@ import (
 // Configuration constants.
 const (
 	maxBulkSeats                = repository.MaxTicketsPerUser
-	bulkChunkSize               = 50
 	purchaseProcessingExtension = 2 * time.Minute
 	paymentEntryExtension       = 5 * time.Minute // time to type card details
 )
 
-// Sentinel errors for booking service operations.
+// Sentinel errors for booking service operations. Those that start in the repository are the
+// same values under this package's names, so callers never need to import the repository.
 var (
-	ErrBookingNotFound    = errors.New("booking not found")
-	ErrNoAvailableSeats   = errors.New("no available seats")
-	ErrSeatBeingBooked    = errors.New("seat is currently being booked by another user")
-	ErrSeatNotAvailable   = errors.New("seat is not available")
+	ErrBookingNotFound    = repository.ErrBookingNotFound
+	ErrNoAvailableSeats   = repository.ErrNoAvailableSeats
+	ErrSeatNotFound       = repository.ErrSeatNotFound
+	ErrSeatBeingBooked    = repository.ErrSeatAlreadyBooked
+	ErrSeatNotAvailable   = repository.ErrSeatNotAvailable
+	ErrNotReserved        = repository.ErrBookingNotReserved
+	ErrBookingExpired     = repository.ErrBookingExpired
+	ErrTicketLimit        = repository.ErrTicketLimitReached
 	ErrUnauthorized       = errors.New("unauthorized")
-	ErrNotReserved        = errors.New("booking is not in reserved status")
-	ErrBookingExpired     = errors.New("booking has expired")
 	ErrOnlyReservedCancel = errors.New("only reserved bookings can be cancelled")
 	ErrNoSeatsRequested   = errors.New("no seats requested")
 	ErrTooManySeats       = fmt.Errorf("maximum %d seats per bulk request", maxBulkSeats)
-	ErrTicketLimit        = repository.ErrTicketLimitReached
 )
 
 // CacheInvalidator is a callback function type for invalidating event cache.
@@ -48,31 +48,48 @@ type BookingEventPublisher interface {
 	PublishBookingEvent(ctx context.Context, eventType string, booking *models.Booking, metadata map[string]interface{}) error
 }
 
+// BookingStore is the persistence BookingService needs. Each write is one database
+// transaction; those returning several bookings act on the whole group reserved together.
+type BookingStore interface {
+	CreateReservations(userID, eventID uuid.UUID, seatNumbers []string, expiresAt time.Time) ([]*models.Booking, error)
+	FindByID(id uuid.UUID) (*models.Booking, error)
+	FindByUserID(userID uuid.UUID) ([]*models.BookingWithDetails, error)
+	FindExpiredReservations() ([]*models.Booking, error)
+	SetPaymentIntentID(id uuid.UUID, paymentIntentID string) (*models.Booking, error)
+	ExtendReservation(id uuid.UUID, extendUntil time.Time) ([]*models.Booking, error)
+	CompletePurchase(id uuid.UUID) ([]*models.Booking, error)
+	CompletePaidPurchase(id uuid.UUID) ([]*models.Booking, error)
+	CancelReservation(id uuid.UUID) ([]*models.Booking, error)
+	ReleaseExpiredReservation(id uuid.UUID) ([]*models.Booking, error)
+}
+
+// PaymentGateway is the payment provider BookingService needs; PaymentService is the Razorpay one.
+type PaymentGateway interface {
+	IsEnabled() bool
+	PreparePaymentIntent(ctx context.Context, group []*models.Booking) (*PaymentResult, error)
+	GetPayment(ctx context.Context, orderID string) (*PaymentResult, error)
+	RefundPayment(ctx context.Context, orderID string) error
+}
+
 // BookingService handles booking-related business logic.
 type BookingService struct {
-	bookingRepo      *repository.BookingRepository
-	eventRepo        *repository.EventRepository
-	seatRepo         *repository.SeatRepository
+	bookingRepo      BookingStore
 	config           *config.Config
 	expiryQueue      *queue.ExpiryQueue
 	cacheInvalidator CacheInvalidator
-	paymentService   *PaymentService
+	paymentService   PaymentGateway
 	eventPublisher   BookingEventPublisher
 }
 
 // NewBookingService creates a new BookingService instance.
 func NewBookingService(
-	bookingRepo *repository.BookingRepository,
-	eventRepo *repository.EventRepository,
-	seatRepo *repository.SeatRepository,
+	bookingRepo BookingStore,
 	cfg *config.Config,
 	expiryQueue *queue.ExpiryQueue,
-	paymentService *PaymentService,
+	paymentService PaymentGateway,
 ) *BookingService {
 	return &BookingService{
 		bookingRepo:    bookingRepo,
-		eventRepo:      eventRepo,
-		seatRepo:       seatRepo,
 		config:         cfg,
 		expiryQueue:    expiryQueue,
 		paymentService: paymentService,
@@ -96,42 +113,52 @@ func (s *BookingService) invalidateCache(ctx context.Context, eventID uuid.UUID)
 
 // ReserveSeat reserves a specific seat for a user with a time-limited hold.
 func (s *BookingService) ReserveSeat(ctx context.Context, userID uuid.UUID, req *models.ReserveSeatRequest) (*models.Booking, error) {
-	expiresAt := time.Now().Add(s.config.Booking.ReservationTimeout())
-	booking, err := s.bookingRepo.CreateReservation(userID, req.EventID, req.SeatNumber, expiresAt)
+	bookings, err := s.reserve(ctx, userID, req.EventID, []string{req.SeatNumber})
 	if err != nil {
-		if errors.Is(err, repository.ErrSeatAlreadyBooked) {
-			return nil, ErrSeatBeingBooked
-		}
-		if errors.Is(err, repository.ErrSeatNotAvailable) {
-			return nil, ErrSeatNotAvailable
-		}
-		if errors.Is(err, repository.ErrNoAvailableSeats) {
-			return nil, ErrNoAvailableSeats
-		}
-		if errors.Is(err, repository.ErrEventNotFound) {
-			return nil, repository.ErrEventNotFound
-		}
-		if errors.Is(err, repository.ErrTicketLimitReached) {
-			return nil, ErrTicketLimit
-		}
-		return nil, fmt.Errorf("create reservation: %w", err)
+		return nil, err
+	}
+	return bookings[0], nil
+}
+
+// BulkReserve reserves every requested seat or, if any can't be held, none of them.
+func (s *BookingService) BulkReserve(ctx context.Context, userID uuid.UUID, req *models.BulkReserveRequest) ([]*models.Booking, error) {
+	if len(req.SeatNumbers) == 0 {
+		return nil, ErrNoSeatsRequested
+	}
+	if len(req.SeatNumbers) > maxBulkSeats {
+		return nil, ErrTooManySeats
+	}
+	return s.reserve(ctx, userID, req.EventID, req.SeatNumbers)
+}
+
+// reserve holds the seats in one transaction. Everything after it runs only once they are
+// committed, so live seat maps never show a hold that was rolled back.
+func (s *BookingService) reserve(ctx context.Context, userID, eventID uuid.UUID, seatNumbers []string) ([]*models.Booking, error) {
+	expiresAt := time.Now().Add(s.config.Booking.ReservationTimeout())
+	bookings, err := s.bookingRepo.CreateReservations(userID, eventID, seatNumbers, expiresAt)
+	if err != nil {
+		return nil, err // shown to the user as is
 	}
 
 	if s.expiryQueue != nil {
-		if err := s.expiryQueue.Add(ctx, booking.ID.String(), booking.ExpiresAt); err != nil {
-			log.Printf("Warning: failed to enqueue reservation expiry booking_id=%s: %v", booking.ID, err)
+		for _, booking := range bookings {
+			if err := s.expiryQueue.Add(ctx, booking.ID.String(), booking.ExpiresAt); err != nil {
+				log.Printf("Warning: failed to enqueue reservation expiry booking_id=%s: %v", booking.ID, err)
+			}
 		}
 	}
 
-	s.markSeatReadPrimary(ctx, userID, req.EventID)
-	s.invalidateCache(ctx, req.EventID)
-	s.publishEvent(ctx, "booking.reserved", booking, map[string]interface{}{"source": "booking_service"})
+	s.markSeatReadPrimary(ctx, userID, eventID)
+	s.invalidateCache(ctx, eventID)
+	for _, booking := range bookings {
+		s.publishEvent(ctx, "booking.reserved", booking, map[string]interface{}{"source": "booking_service"})
+	}
 
-	return booking, nil
+	return bookings, nil
 }
 
 // StartPayment returns the Razorpay order the browser's checkout pays, and extends the hold
-// so the seat can't lapse while the customer is paying.
+// so the seats can't lapse while the customer is paying. It covers every seat reserved together.
 func (s *BookingService) StartPayment(ctx context.Context, userID, bookingID uuid.UUID) (*PaymentResult, error) {
 	booking, err := s.findOwnBooking(userID, bookingID)
 	if err != nil {
@@ -140,16 +167,17 @@ func (s *BookingService) StartPayment(ctx context.Context, userID, bookingID uui
 	if booking.Status != models.BookingStatusReserved {
 		return nil, ErrNotReserved
 	}
-	if booking, err = s.extendHold(ctx, booking, paymentEntryExtension); err != nil {
+	group, err := s.extendHold(ctx, booking, paymentEntryExtension)
+	if err != nil {
 		return nil, err
 	}
-	if booking, err = s.ensurePaymentIntent(ctx, booking); err != nil {
+	if booking, err = s.ensurePaymentIntent(ctx, group); err != nil {
 		return nil, err
 	}
 	return s.paymentService.GetPayment(ctx, *booking.PaymentIntentID)
 }
 
-// PurchaseBooking completes the purchase of a reserved booking. With Razorpay it records a
+// PurchaseBooking completes the purchase of a reserved booking and every seat reserved with it. With Razorpay it records a
 // payment the browser already made (called by the client after paying, and by the webhook,
 // so it must be idempotent); without Razorpay keys the payment is simulated.
 func (s *BookingService) PurchaseBooking(ctx context.Context, userID, bookingID uuid.UUID) (*models.Booking, error) {
@@ -168,28 +196,18 @@ func (s *BookingService) PurchaseBooking(ctx context.Context, userID, bookingID 
 		_ = s.ReleaseExpiredBooking(ctx, booking)
 		return nil, ErrBookingExpired
 	}
-	if booking, err = s.extendHold(ctx, booking, purchaseProcessingExtension); err != nil {
-		return nil, err
-	}
-	if booking, err = s.ensurePaymentIntent(ctx, booking); err != nil {
-		return nil, err
-	}
-
-	booking, err = s.bookingRepo.CompletePurchase(bookingID)
+	group, err := s.extendHold(ctx, booking, purchaseProcessingExtension)
 	if err != nil {
-		if errors.Is(err, repository.ErrBookingExpired) {
-			return nil, ErrBookingExpired
-		}
-		if errors.Is(err, repository.ErrBookingNotReserved) {
-			if updated, findErr := s.bookingRepo.FindByID(bookingID); findErr == nil && updated.Status == models.BookingStatusPurchased {
-				return updated, nil
-			}
-			return nil, ErrNotReserved
-		}
-		return nil, fmt.Errorf("complete purchase: %w", err)
+		return nil, err
 	}
-	s.afterPurchase(ctx, booking)
-	return booking, nil
+	if _, err = s.ensurePaymentIntent(ctx, group); err != nil {
+		return nil, err
+	}
+	if group, err = s.bookingRepo.CompletePurchase(bookingID); err != nil {
+		return nil, err
+	}
+	s.afterHoldEnded(ctx, group, "booking.purchased")
+	return bookingIn(group, bookingID), nil
 }
 
 // completePaidBooking records the sale once Razorpay reports the order paid. A hold that
@@ -208,6 +226,9 @@ func (s *BookingService) completePaidBooking(ctx context.Context, booking *model
 	if err != nil {
 		return nil, err
 	}
+	if payment.Status == PaymentRefunded {
+		return nil, ErrPaidAfterExpiry
+	}
 	if payment.Status != PaymentSucceeded {
 		return nil, ErrPaymentNotCompleted
 	}
@@ -223,28 +244,39 @@ func (s *BookingService) completePaidBooking(ctx context.Context, booking *model
 	if err != nil {
 		return nil, fmt.Errorf("complete paid purchase: %w", err)
 	}
-	s.afterPurchase(ctx, purchased)
-	return purchased, nil
+	s.afterHoldEnded(ctx, purchased, "booking.purchased")
+	return bookingIn(purchased, booking.ID), nil
 }
 
-func (s *BookingService) afterPurchase(ctx context.Context, booking *models.Booking) {
+// afterHoldEnded runs once a group was purchased, cancelled or expired, after the commit.
+func (s *BookingService) afterHoldEnded(ctx context.Context, group []*models.Booking, eventType string) {
 	if s.expiryQueue != nil {
-		if err := s.expiryQueue.Remove(ctx, booking.ID.String()); err != nil {
-			log.Printf("Warning: failed to remove reservation expiry booking_id=%s: %v", booking.ID, err)
+		for _, booking := range group {
+			if err := s.expiryQueue.Remove(ctx, booking.ID.String()); err != nil {
+				log.Printf("Warning: failed to remove reservation expiry booking_id=%s: %v", booking.ID, err)
+			}
 		}
 	}
-	s.markSeatReadPrimary(ctx, booking.UserID, booking.EventID)
-	s.invalidateCache(ctx, booking.EventID)
-	s.publishEvent(ctx, "booking.purchased", booking, map[string]interface{}{"source": "booking_service"})
+	s.markSeatReadPrimary(ctx, group[0].UserID, group[0].EventID)
+	s.invalidateCache(ctx, group[0].EventID)
+	for _, booking := range group {
+		s.publishEvent(ctx, eventType, booking, map[string]interface{}{"source": "booking_service"})
+	}
+}
+
+func bookingIn(group []*models.Booking, id uuid.UUID) *models.Booking {
+	for _, booking := range group {
+		if booking.ID == id {
+			return booking
+		}
+	}
+	return group[0]
 }
 
 func (s *BookingService) findOwnBooking(userID, bookingID uuid.UUID) (*models.Booking, error) {
 	booking, err := s.bookingRepo.FindByID(bookingID)
 	if err != nil {
-		if errors.Is(err, repository.ErrBookingNotFound) {
-			return nil, ErrBookingNotFound
-		}
-		return nil, fmt.Errorf("find booking: %w", err)
+		return nil, err
 	}
 	if booking.UserID != userID {
 		return nil, ErrUnauthorized
@@ -252,33 +284,28 @@ func (s *BookingService) findOwnBooking(userID, bookingID uuid.UUID) (*models.Bo
 	return booking, nil
 }
 
-// extendHold keeps a reservation alive for at least d more (never shortens it).
-func (s *BookingService) extendHold(ctx context.Context, booking *models.Booking, d time.Duration) (*models.Booking, error) {
+// extendHold keeps a reservation, and those made with it, alive for at least d more (never shortens it).
+func (s *BookingService) extendHold(ctx context.Context, booking *models.Booking, d time.Duration) ([]*models.Booking, error) {
 	if time.Now().After(booking.ExpiresAt) {
 		_ = s.ReleaseExpiredBooking(ctx, booking)
 		return nil, ErrBookingExpired
 	}
-	booking, err := s.bookingRepo.ExtendReservation(booking.ID, time.Now().Add(d))
+	group, err := s.bookingRepo.ExtendReservation(booking.ID, time.Now().Add(d))
 	if err != nil {
-		switch {
-		case errors.Is(err, repository.ErrBookingExpired):
-			return nil, ErrBookingExpired
-		case errors.Is(err, repository.ErrBookingNotReserved):
-			return nil, ErrNotReserved
-		case errors.Is(err, repository.ErrSeatNotAvailable):
-			return nil, ErrSeatNotAvailable
-		}
-		return nil, fmt.Errorf("extend reservation: %w", err)
+		return nil, err
 	}
 	if s.expiryQueue != nil {
-		if err := s.expiryQueue.Add(ctx, booking.ID.String(), booking.ExpiresAt); err != nil {
-			log.Printf("Warning: failed to extend reservation expiry booking_id=%s: %v", booking.ID, err)
+		for _, booking := range group {
+			if err := s.expiryQueue.Add(ctx, booking.ID.String(), booking.ExpiresAt); err != nil {
+				log.Printf("Warning: failed to extend reservation expiry booking_id=%s: %v", booking.ID, err)
+			}
 		}
 	}
-	return booking, nil
+	return group, nil
 }
 
-func (s *BookingService) ensurePaymentIntent(ctx context.Context, booking *models.Booking) (*models.Booking, error) {
+func (s *BookingService) ensurePaymentIntent(ctx context.Context, group []*models.Booking) (*models.Booking, error) {
+	booking := group[0]
 	if s.paymentService == nil {
 		return booking, nil
 	}
@@ -286,7 +313,7 @@ func (s *BookingService) ensurePaymentIntent(ctx context.Context, booking *model
 		return booking, nil
 	}
 
-	result, err := s.paymentService.PreparePaymentIntent(ctx, booking)
+	result, err := s.paymentService.PreparePaymentIntent(ctx, group)
 	if err != nil {
 		return nil, fmt.Errorf("prepare payment intent: %w", err)
 	}
@@ -350,92 +377,8 @@ func (s *BookingService) ReleaseExpiredBooking(ctx context.Context, booking *mod
 		return fmt.Errorf("release expired reservation: %w", err)
 	}
 
-	s.markSeatReadPrimary(ctx, booking.UserID, released.EventID)
-	s.invalidateCache(ctx, released.EventID)
-	s.publishEvent(ctx, "booking.expired", released, map[string]interface{}{"source": "booking_service"})
-
+	s.afterHoldEnded(ctx, released, "booking.expired")
 	return nil
-}
-
-// BulkReserve reserves multiple seats for a user in a single operation.
-// Seats are processed in parallel chunks. If any reservation fails, all
-// successful reservations are rolled back.
-func (s *BookingService) BulkReserve(ctx context.Context, userID uuid.UUID, req *models.BulkReserveRequest) ([]*models.Booking, error) {
-	seats := req.SeatNumbers
-	if len(seats) == 0 {
-		return nil, ErrNoSeatsRequested
-	}
-	if len(seats) > maxBulkSeats {
-		return nil, ErrTooManySeats
-	}
-
-	chunks := s.chunkSeats(seats, bulkChunkSize)
-
-	type reserveOutcome struct {
-		booking *models.Booking
-		err     error
-	}
-
-	outcomes := make(chan reserveOutcome, len(seats))
-	var wg sync.WaitGroup
-
-	for _, chunk := range chunks {
-		wg.Add(1)
-		go func(seatNumbers []string) {
-			defer wg.Done()
-			for _, seatNum := range seatNumbers {
-				r := &models.ReserveSeatRequest{EventID: req.EventID, SeatNumber: seatNum}
-				booking, err := s.ReserveSeat(ctx, userID, r)
-				outcomes <- reserveOutcome{booking: booking, err: err}
-				if err != nil {
-					return
-				}
-			}
-		}(chunk)
-	}
-
-	go func() {
-		wg.Wait()
-		close(outcomes)
-	}()
-
-	successful := make([]*models.Booking, 0, len(seats))
-	var firstErr error
-	for outcome := range outcomes {
-		if outcome.err != nil {
-			if firstErr == nil {
-				firstErr = outcome.err
-			}
-			continue
-		}
-		successful = append(successful, outcome.booking)
-	}
-
-	if firstErr != nil {
-		for _, b := range successful {
-			if cancelled, err := s.bookingRepo.CancelReservation(b.ID); err == nil {
-				s.invalidateCache(ctx, cancelled.EventID)
-				if s.expiryQueue != nil {
-					_ = s.expiryQueue.Remove(ctx, cancelled.ID.String())
-				}
-			}
-		}
-		return nil, fmt.Errorf("bulk reserve failed: %w", firstErr)
-	}
-
-	return successful, nil
-}
-
-func (s *BookingService) chunkSeats(seats []string, size int) [][]string {
-	chunks := make([][]string, 0, (len(seats)+size-1)/size)
-	for i := 0; i < len(seats); i += size {
-		end := i + size
-		if end > len(seats) {
-			end = len(seats)
-		}
-		chunks = append(chunks, seats[i:end])
-	}
-	return chunks
 }
 
 // GetUserBookings retrieves all bookings for a specific user.
@@ -449,35 +392,15 @@ func (s *BookingService) GetUserBookings(userID uuid.UUID) ([]*models.BookingWit
 
 // GetBookingByID retrieves a booking by ID, verifying the requesting user owns it.
 func (s *BookingService) GetBookingByID(userID, bookingID uuid.UUID) (*models.Booking, error) {
-	booking, err := s.bookingRepo.FindByID(bookingID)
-	if err != nil {
-		if errors.Is(err, repository.ErrBookingNotFound) {
-			return nil, ErrBookingNotFound
-		}
-		return nil, fmt.Errorf("find booking: %w", err)
-	}
-
-	if booking.UserID != userID {
-		return nil, ErrUnauthorized
-	}
-
-	return booking, nil
+	return s.findOwnBooking(userID, bookingID)
 }
 
-// CancelBooking cancels a reserved booking and releases the seat.
+// CancelBooking cancels a reserved booking, and those made with it, and releases the seats.
 func (s *BookingService) CancelBooking(ctx context.Context, userID, bookingID uuid.UUID) error {
-	booking, err := s.bookingRepo.FindByID(bookingID)
+	booking, err := s.findOwnBooking(userID, bookingID)
 	if err != nil {
-		if errors.Is(err, repository.ErrBookingNotFound) {
-			return ErrBookingNotFound
-		}
-		return fmt.Errorf("find booking: %w", err)
+		return err
 	}
-
-	if booking.UserID != userID {
-		return ErrUnauthorized
-	}
-
 	if booking.Status != models.BookingStatusReserved {
 		return ErrOnlyReservedCancel
 	}
@@ -496,16 +419,7 @@ func (s *BookingService) CancelBooking(ctx context.Context, userID, bookingID uu
 		return fmt.Errorf("cancel reservation: %w", err)
 	}
 
-	if s.expiryQueue != nil {
-		if err := s.expiryQueue.Remove(ctx, bookingID.String()); err != nil {
-			log.Printf("Warning: failed to remove reservation expiry booking_id=%s: %v", bookingID, err)
-		}
-	}
-
-	s.markSeatReadPrimary(ctx, userID, cancelled.EventID)
-	s.invalidateCache(ctx, cancelled.EventID)
-	s.publishEvent(ctx, "booking.cancelled", cancelled, map[string]interface{}{"source": "booking_service"})
-
+	s.afterHoldEnded(ctx, cancelled, "booking.cancelled")
 	return nil
 }
 

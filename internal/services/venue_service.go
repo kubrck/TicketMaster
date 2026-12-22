@@ -1,8 +1,6 @@
 package services
 
 import (
-	"errors"
-
 	"event-ticketing-system/internal/models"
 	"event-ticketing-system/internal/repository"
 
@@ -34,21 +32,8 @@ func (s *VenueService) CreateVenue(req *models.CreateVenueRequest) (*models.Venu
 	return venue, nil
 }
 
-func (s *VenueService) GetVenueByID(idStr string) (*models.Venue, error) {
-	id, err := uuid.Parse(idStr)
-	if err != nil {
-		return nil, errors.New("invalid venue ID")
-	}
-
-	venue, err := s.venueRepo.FindByID(id)
-	if err != nil {
-		if err == repository.ErrVenueNotFound {
-			return nil, errors.New("venue not found")
-		}
-		return nil, err
-	}
-
-	return venue, nil
+func (s *VenueService) GetVenueByID(id uuid.UUID) (*models.Venue, error) {
+	return s.venueRepo.FindByID(id)
 }
 
 func (s *VenueService) ListVenues() ([]*models.Venue, error) {

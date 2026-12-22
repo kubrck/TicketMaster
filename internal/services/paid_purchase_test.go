@@ -57,13 +57,13 @@ func TestCompletePaidPurchase(t *testing.T) {
 
 	// Hold ran out but was not released yet: the seat is still this booking's.
 	held := reserveExpired("R1-S1", 0)
-	if b, err := repo.CompletePaidPurchase(held.ID); err != nil || b.Status != models.BookingStatusPurchased {
+	if b, err := repo.CompletePaidPurchase(held.ID); err != nil || b[0].Status != models.BookingStatusPurchased {
 		t.Fatalf("expired but unreleased: got %v, %v", b, err)
 	}
 	if got := seatStatus("R1-S1"); got != string(models.SeatStatusSold) {
 		t.Errorf("R1-S1 = %s, want sold", got)
 	}
-	if b, err := repo.CompletePaidPurchase(held.ID); err != nil || b.Status != models.BookingStatusPurchased {
+	if b, err := repo.CompletePaidPurchase(held.ID); err != nil || b[0].Status != models.BookingStatusPurchased {
 		t.Errorf("repeat (retried webhook): got %v, %v", b, err)
 	}
 
@@ -72,7 +72,7 @@ func TestCompletePaidPurchase(t *testing.T) {
 	if _, err := repo.ReleaseExpiredReservation(released.ID); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-	if b, err := repo.CompletePaidPurchase(released.ID); err != nil || b.Status != models.BookingStatusPurchased {
+	if b, err := repo.CompletePaidPurchase(released.ID); err != nil || b[0].Status != models.BookingStatusPurchased {
 		t.Fatalf("released, seat free: got %v, %v", b, err)
 	}
 

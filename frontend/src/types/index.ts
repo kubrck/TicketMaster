@@ -109,6 +109,7 @@ export type BookingStatusType = typeof BookingStatus[keyof typeof BookingStatus]
 // Booking represents a ticket booking
 export interface Booking {
   id: string;
+  group_id?: string; // shared by seats reserved together: paid and released as one
   user_id: string;
   event_id: string;
   seat_id: string;

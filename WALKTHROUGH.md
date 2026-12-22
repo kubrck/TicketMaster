@@ -227,8 +227,8 @@ p.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, status)
 **Step 2, one Postgres transaction** ([`booking_repository.go`](internal/repository/booking_repository.go)):
 ```sql
 BEGIN;
--- a) read the price. Plain read: the event row is NOT locked any more
-SELECT ticket_price FROM events WHERE id = $1;                 -- no row → 404
+-- a) read the price. KEY SHARE: reservations never block each other, only a delete of the event
+SELECT ticket_price FROM events WHERE id = $1 FOR KEY SHARE;   -- no row → 404
 
 -- b) ticket limit: lock the buyer's row, then count their seats for this event
 SELECT 1 FROM users WHERE id = $user FOR UPDATE;   -- this buyer's parallel requests go one at a time
@@ -239,6 +239,7 @@ SELECT count(*) FROM bookings WHERE user_id = $user AND event_id = $1
 SELECT ... FROM seats WHERE event_id = $1 AND seat_number = $2 FOR UPDATE NOWAIT;
 --    lock busy                 → ErrSeatAlreadyBooked → 409
 --    status != 'available'     → ErrSeatNotAvailable  → 409
+--    no such seat              → ErrSeatNotFound      → 404
 
 -- d) hold it and create the booking
 UPDATE seats SET status = 'reserved', reserved_at = now(), reserved_until = now() + 10 min WHERE id = …;
@@ -255,7 +256,9 @@ COMMIT;      -- any error → ROLLBACK, so nothing is half-done
 
 **With Kafka on (the demo),** the handler doesn't run this itself: it answers **202** with a `job_id`, a worker runs the same steps, and the frontend polls the job (§8). If Kafka can't take the command within 3 s, the handler runs it synchronously and answers 201.
 
-**Why double-booking is impossible:** only one transaction can hold the seat's row lock; the status check happens while holding it; and the booking and seat change commit together or not at all. Bookings for **different seats** of the same event no longer block each other (§13.1).
+**Why double-booking is impossible:** only one transaction can hold the seat's row lock; the status check happens while holding it; and the booking and seat change commit together or not at all. As a last line of defence, a partial unique index (`idx_bookings_one_active_per_seat`) makes Postgres itself refuse a second active booking for a seat. Bookings for **different seats** of the same event no longer block each other (§13.1).
+
+**Several seats at once: `POST /api/v1/bookings/bulk-reserve`.** Pick up to 10 seats on the map; the same transaction holds all of them or none. The bookings share a `group_id`, and from then on the group is one order: one Razorpay payment for the full amount, and purchase, cancel and expiry always apply to all of it. If a late payment arrives and even one seat is gone, none are given and the whole payment is refunded. One seat goes through `/reserve` (and Kafka); several go through this endpoint directly.
 
 ### 5.6 My Tickets: `GET /api/v1/bookings/my-bookings`
 - **One SQL join** returns each booking with its event title, date, seat number and venue. It reads from the replica, and unlike seat reads it has no read-your-writes marker, so a change you just made can take a moment (replica lag) to show (§14).
@@ -268,7 +271,7 @@ Payments go through **Razorpay** in **test mode** (Stripe doesn't onboard Indian
 **1. Pay button → `POST /api/v1/bookings/:id/payment`** ([`booking_service.go`](internal/services/booking_service.go) `StartPayment`):
 - the booking must be yours and still `reserved`;
 - the hold is **extended by 5 minutes**, so it can't run out while you're in the payment window;
-- a **Razorpay order** is created for the price in paise (`POST /v1/orders`, with the booking, user, event and seat IDs in its `notes`), or the booking's existing order is reused. Its ID is stored in `bookings.payment_intent_id`;
+- a **Razorpay order** is created for the price in paise (`POST /v1/orders`, for all seats reserved together, with the booking, user and event IDs in its `notes`), or the booking's existing order is reused. Its ID is stored in `bookings.payment_intent_id`;
 - the response gives the browser the order ID and the public key ID. Without keys it returns `{"simulated": true}`.
 
 **2. The browser opens Razorpay Checkout** ([`services/razorpay.ts`](frontend/src/services/razorpay.ts)). Card, UPI or netbanking details go straight from the browser to Razorpay; our server never sees them. The site's Content-Security-Policy allows exactly Razorpay's script, frame and API hosts.
@@ -284,13 +287,15 @@ lockKey  := fmt.Sprintf("idempotency:lock:%v:%s", userID, idempotencyKey)
 - **Saved response found:** **replay it**; the handler never runs.
 - **Otherwise:** take the lock with `SETNX` (30 s). A concurrent duplicate gets **409** *"already in progress"*.
 - **Success (2xx):** save the response for 24 h, then release the lock.
-- **Failure:** keep the lock until it expires, so a retry with the same key can't run while the original might still be in flight.
+- **Refused (4xx):** nothing happened, so release the lock; the client can fix the cause and reuse the key.
+- **Server error (5xx):** the outcome is unknown, so keep the lock until it expires.
+- **Same key, different body:** **422**, instead of replaying an answer to another request.
 - **Why the per-user scoping matters:** before it, another user sending the same key would have been served *your* saved response. The smoke test checks this.
 
 **5. The server asks Razorpay, not the browser, whether it's paid** (`completePaidBooking`, [`payment_service.go`](internal/services/payment_service.go)):
 - already `purchased` → return it unchanged;
-- no order on the booking → **400**;
-- `GET /v1/orders/:id`: `paid` counts as paid; if a payment is only *authorized*, the server captures it; anything else → **402** *"payment has not been completed"*. So a forged "success" from the browser can't buy a seat.
+- no order on the booking → **409**;
+- `GET /v1/orders/:id`: `paid` counts as paid, unless the payment was refunded (Razorpay keeps calling a refunded order "paid"); if a payment is only *authorized*, the server captures it; anything else → **402** *"payment has not been completed"*. So a forged "success" from the browser can't buy a seat.
 
 **6. The `CompletePaidPurchase` transaction** ([`booking_repository.go`](internal/repository/booking_repository.go)):
 - `purchased` → no-op (a retried webhook or double submit is harmless);
@@ -434,7 +439,7 @@ Delete a user  → their bookings
 | `venues` | `name`, `address`, `capacity` |
 | `events` | `venue_id`, `title`, `description`, `event_date`, `ticket_price`, `total_seats`, `created_by` (`available_seats` is computed on read; the stored column is no longer used) |
 | `seats` | `event_id`, `seat_number` (unique per event), `status` (`available` / `reserved` / `sold`), `reserved_until` |
-| `bookings` | `user_id`, `event_id`, `seat_id`, `status` (`reserved` / `purchased` / `cancelled` / `expired`), `total_amount`, `expires_at`, `purchased_at`, `payment_intent_id` (Razorpay order ID, or `sim_<id>` when simulated) |
+| `bookings` | `group_id` (seats reserved together), `user_id`, `event_id`, `seat_id`, `status` (`reserved` / `purchased` / `cancelled` / `expired`), `total_amount`, `expires_at`, `purchased_at`, `payment_intent_id` (Razorpay order ID, or `sim_<id>` when simulated) |
 
 ### Redis
 | Key | Purpose | Lifetime |
@@ -511,10 +516,12 @@ Delete a user  → their bookings
 
 | Test | What it proves | Run it |
 |---|---|---|
-| `scripts/smoke_test.sh` | **26 end-to-end checks (28 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
+| `scripts/smoke_test.sh` | **27 end-to-end checks (29 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
 | `TestReserveSeatConcurrentBuyers` | **50 goroutines race for one seat** against real Postgres. Checks exactly 1 winner, 49 clean rejections, 1 active booking, the right seats held and free, **1 seat left** (computed count), and exactly 1 live update. Passes under `-race`. | below |
 | `TestReserveSeatTicketLimit` | **One buyer fires 12 reservations at once**: exactly 10 succeed and 2 get the ticket-limit error. It caught a real bug in the first version (below). | below |
 | `TestDeleteEventProtectsSoldTickets` | An event with a sold ticket is refused without `force`, the purchase survives, the forced delete removes everything, and a second delete gets "not found" | below |
+| `booking_atomicity_test.go` | **Bulk reserve is all-or-nothing** (no rows and no live-map updates after a failure), **a delete waits for a purchase in progress** and is then refused, the database refuses a second active booking per seat, and a paid booking whose seat is gone is refunded once (fake store and gateway, no database needed) | below |
+| `TestIdempotencyKey` | Replay, 422 for a reused key with another body, retry allowed after a 4xx, blocked after a 5xx | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/middleware` |
 | Payments tests | A fake Razorpay server: paid and unpaid orders, an authorized payment captured once, bad keys, refunds made once and skipped when already refunded; the webhook refuses missing, wrong or tampered signatures; `TestCompletePaidPurchase` (real Postgres) covers paying after the hold ran out, with the seat still free or taken | `go test ./internal/...` |
 | Google sign-in tests | `TestGoogleVerifier`: a valid token passes; wrong audience, wrong issuer, expired, unknown key, forged signature and garbage are refused. `TestGoogleLogin` (real Postgres): create, sign in again after an email change, unverified email refused, link to a password account (password still works), a second Google account refused | `go test ./internal/services -run Google` |
 | Kafka client config tests | Plaintext, SCRAM, bad mechanism, bad CA, CA with escaped newlines | `go test ./internal/config` |
@@ -615,6 +622,18 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 - **Account takeover was the risk to design against:** linking by email only happens when Google says the email is verified and is authoritative for it (Gmail, or Workspace with `hd`; added after a security review, following Google's guidance), accounts are then matched by Google's stable `sub` rather than the email, and an account linked to one Google account can't be claimed by another. Google-only accounts get an empty password hash, which bcrypt never matches.
 - The CSP allows Google's sign-in hosts, and the button only appears when a client ID is configured.
 
+### 13.16 API and transaction review (Dec 22)
+- **Bulk reserve wasn't atomic.** It ran one transaction per seat and cancelled the winners if one failed. Other buyers briefly saw those seats as taken, and live maps kept showing them as held because the rollback was never published. **Fix:** one transaction for all seats, published only after commit. Single reserve uses the same code path.
+- **Deleting an event could erase a ticket bought at the same moment.** **Fix:** the delete locks the event and its bookings, waits for purchases in progress, then counts the sales. Reservations lock the event first too, so the two can't deadlock.
+- **An unknown seat number answered 500** (and was retried, then dead-lettered, through Kafka). Now 404, and permanent.
+- **One error, one status.** Four separate error mappings disagreed (an unknown event was 404 on reserve but 400 on bulk reserve). One table now decides: state conflicts are 409, someone else's booking is 404 everywhere, and unexpected errors are logged but never shown.
+- **Any logged-in user could read any job's status** if they knew its ID. Jobs now carry their owner.
+- **SOLID:** `BookingService` depends on two small interfaces (`BookingStore`, `PaymentGateway`) instead of concrete types, so the refund path is unit-tested with fakes. Handlers no longer import the repository layer. Unused repository methods that changed seats or bookings outside a transaction were deleted.
+- **A refunded customer could get the seat for free.** After a late payment was refunded, Razorpay still reports the order as "paid", so asking again once the seat was free recorded a purchase with no money behind it. **Fix:** the payment itself must be captured and not refunded.
+- **Events could be larger than their venue.** Only the admin form limited the seats; the API now refuses it (400).
+- **Buying several tickets:** seats reserved together share a `group_id` and are paid, cancelled and expired as one (§5.5).
+- **Smaller fixes:** empty lists are `[]` instead of `null`, a database error on `GET /venues/:id` is 500 instead of 404, and two simultaneous sign-ups with one email give 409 instead of 500. Swagger is generated from the code again.
+
 ---
 
 ## 14. Still open: honest gaps
@@ -623,13 +642,13 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 |---|---|---|
 | 1 | **Say "60K concurrent WebSocket connections", not "50K+ concurrent requests"** | **60K concurrent WebSocket connections is measured** (§12): one instance, on a laptop. HTTP throughput is only measured on Render's free plan (about 120–200 API requests per second). Nothing has measured "50K concurrent requests", and the README no longer claims it. |
 | 2 | **Payments are in test mode** | Going live needs Razorpay account activation (KYC) and live keys. There's no admin refund screen; refunds only happen automatically for late payments. |
-| 3 | **Swagger is missing the December endpoints** | `POST /auth/google` and `POST /bookings/{id}/payment` have annotations in the code but `docs/docs.go` wasn't regenerated (`swag init`); `POST /webhooks/razorpay` has no annotation. |
+| 3 | **Events are published after the commit, not with it** | If the process dies between the two, the booking is safe but its cache clear and live update are lost. Fix: a transactional outbox. |
 | 4 | **My Tickets reads from the replica without read-your-writes** | Seat reads switch to the primary right after your own change; the my-bookings query doesn't, so a booking you just changed can show its old state for a moment (replica lag). |
 | 5 | **Tokens can't be revoked** | JWTs live 24 h in `localStorage`; a logout or password change doesn't end old sessions. Rotating `JWT_SECRET` on Render logs everyone out. |
 | 6 | **The ticket limit is per account** | Sign-up needs no email verification, so a determined scalper can make more accounts (slowed by the 20/min sign-up limit). Google sign-in only accepts verified emails, but anyone can make Google accounts. Real fixes: phone verification, CAPTCHA, a queue. |
 | 7 | **Free tier can be flooded** | Any 0.1-CPU server can be overwhelmed by enough traffic; the limits raise the cost, they don't make it immune. |
-| 8 | **Delete vs. concurrent purchase** | A purchase that commits at the exact moment of a delete isn't re-checked (marked `shortcut:` in the code). Fix: lock the event row during delete. |
-| 9 | **A retry with the same idempotency key within 30 s of a *failure* gets 409** | A side effect of the lock being held after failures. The frontend now uses a new key per payment attempt, so this only affects API clients. |
+| 8 | **Deleting an event never refunds** | A forced delete erases paid bookings without refunding them, and a payment that arrives after its event was deleted is kept. Fix: cancel events (refund, then mark cancelled) instead of deleting them. |
+| 9 | **List endpoints aren't paginated** | Events, venues, users and my-bookings return everything. Fine at this size; cursor pagination changes the response, so it needs the frontend too. |
 | 10 | **Cold start** | The first requests after 15 idle minutes time out (10 s) while Render wakes up. A frontend retry for GET requests would hide it. |
 | 11 | **Venues can't be deleted from the UI** | API or SQL only. |
 | 12 | **The stored `available_seats` column is stale** | Harmless, since it's no longer read; a migration could drop it. |

@@ -24,6 +24,14 @@ import (
 	_ "github.com/lib/pq"
 )
 
+// @title           Event Ticketing System API
+// @version         1.0
+// @description     A high-concurrency event ticketing system with seat booking, row-level locking, idempotent purchases (Razorpay, or simulated without keys), real-time WebSocket seat maps, and optional async processing via Kafka.
+// @BasePath        /api/v1
+// @securityDefinitions.apikey BearerAuth
+// @in              header
+// @name            Authorization
+// @description     Type: Bearer <your JWT token> (the token comes from /auth/login)
 func main() {
 	log.SetOutput(os.Stdout)
 
@@ -74,7 +82,7 @@ func main() {
 	expiryQueue := queue.NewExpiryQueue(redisClient)
 	eventService := services.NewEventService(eventRepo, venueRepo, seatRepo, redisClient, cfg)
 	bookingService := services.NewBookingService(
-		repository.NewBookingRepository(), eventRepo, seatRepo, cfg, expiryQueue, services.NewPaymentService(cfg),
+		repository.NewBookingRepository(), cfg, expiryQueue, services.NewPaymentService(cfg),
 	)
 	bookingService.SetCacheInvalidator(eventService.InvalidateEventCache)
 

@@ -17,10 +17,13 @@ import (
 
 // Sentinel errors for auth service operations.
 var (
-	ErrUserExists     = errors.New("user already exists")
+	ErrUserExists     = repository.ErrUserExists
+	ErrUserNotFound   = repository.ErrUserNotFound
 	ErrInvalidCreds   = errors.New("invalid credentials")
 	ErrAlreadyAdmin   = errors.New("user is already an admin")
 	ErrAlreadyRegular = errors.New("user is already a regular user")
+	// ErrOtherGoogleAccount: the user is already linked to a different Google account.
+	ErrOtherGoogleAccount = repository.ErrOtherGoogleAccount
 	// ErrGoogleDisabled: GOOGLE_CLIENT_ID isn't set.
 	ErrGoogleDisabled = errors.New("google sign-in is not configured")
 	// ErrGoogleEmailUnverified: Google hasn't verified the email, so it can't prove who owns the account.

@@ -64,12 +64,12 @@ func (w *BookingWorker) processBookingJob(ctx context.Context, job *queue.Bookin
 		// the answer and would fill the dead-letter queue with normal outcomes. Returning nil
 		// once the failure is recorded lets the consumer count the message as handled.
 		if IsPermanentBookingError(err) {
-			return w.queue.FailJob(ctx, job.ID, err.Error())
+			return w.queue.FailJob(ctx, job.ID, job.UserID, err.Error())
 		}
 		return w.queue.HandleBookingJobFailure(ctx, job, err.Error())
 	}
 
-	_ = w.queue.CompleteJob(ctx, job.ID, booking.ID)
+	_ = w.queue.CompleteJob(ctx, job.ID, job.UserID, booking.ID)
 
 	if w.hub != nil {
 		seat, err := w.seatRepo.FindByEventAndSeatNumber(job.EventID, job.SeatNumber)
@@ -120,12 +120,12 @@ func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.Purc
 	booking, err := w.bookingService.PurchaseBooking(ctx, job.UserID, job.BookingID)
 	if err != nil {
 		if IsPermanentBookingError(err) {
-			return w.queue.FailJob(ctx, job.ID, err.Error())
+			return w.queue.FailJob(ctx, job.ID, job.UserID, err.Error())
 		}
 		return w.queue.HandlePurchaseJobFailure(ctx, job, err.Error())
 	}
 
-	_ = w.queue.CompleteJob(ctx, job.ID, booking.ID)
+	_ = w.queue.CompleteJob(ctx, job.ID, job.UserID, booking.ID)
 
 	if w.hub != nil {
 		w.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, "sold")
@@ -139,7 +139,7 @@ func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.Purc
 // (ErrSeatBeingBooked) and database errors are temporary, so they are retried.
 func IsPermanentBookingError(err error) bool {
 	for _, permanent := range []error{
-		ErrSeatNotAvailable, ErrNoAvailableSeats, ErrTicketLimit, repository.ErrEventNotFound,
+		ErrSeatNotAvailable, ErrNoAvailableSeats, ErrTicketLimit, ErrEventNotFound, ErrSeatNotFound,
 		ErrBookingNotFound, ErrUnauthorized, ErrNotReserved, ErrBookingExpired,
 		ErrPaymentIntentMissing, ErrPaymentNotCompleted, ErrPaidAfterExpiry,
 	} {

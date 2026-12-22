@@ -41,7 +41,7 @@ export function MyBookingsPage() {
   // Pay: open Razorpay's checkout, then record the purchase. Skips the checkout when payments
   // are simulated, or when this order was already paid (the browser closed before recording).
   const purchaseMutation = useMutation({
-    mutationFn: async (booking: Booking) => {
+    mutationFn: async ({ booking, seats }: { booking: Booking; seats: string }) => {
       const attemptKey = `purchase-${booking.id}-${crypto.randomUUID()}`;
       const payment = await startPayment(booking.id);
       if (!payment.simulated && payment.status !== 'succeeded') {
@@ -50,7 +50,7 @@ export function MyBookingsPage() {
           orderId: payment.order_id,
           amount: payment.amount,
           currency: payment.currency,
-          description: `${booking.event_title || 'Event'} · seat ${booking.seat_number || ''}`.trim(),
+          description: `${booking.event_title || 'Event'} · ${seats}`,
           email: user?.email,
           name: user?.full_name,
         });
@@ -128,12 +128,28 @@ export function MyBookingsPage() {
   const active = (bookings ?? []).filter((b: Booking) => b.status === 'reserved' || b.status === 'purchased');
   const past = (bookings ?? []).filter((b: Booking) => b.status !== 'reserved' && b.status !== 'purchased');
 
-  const renderBooking = (booking: Booking) => {
+  // One ticket card per group: seats reserved together are paid and released together
+  const groupsOf = (list: Booking[]): Booking[][] => {
+    const groups = new Map<string, Booking[]>();
+    for (const b of list) {
+      const key = b.group_id ?? b.id; // an API older than this page sends no group_id
+      groups.set(key, [...(groups.get(key) ?? []), b]);
+    }
+    return [...groups.values()];
+  };
+
+  const renderGroup = (group: Booking[]) => {
+    const booking = group[0];
+    const total = formatPrice(group.reduce((sum, b) => sum + b.total_amount, 0));
+    const seats = group
+      .map((b) => b.seat_number || '')
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .join(', ');
     const isPast = booking.status === 'cancelled' || booking.status === 'expired';
-    const purchasing = purchaseMutation.isPending && purchaseMutation.variables?.id === booking.id;
+    const purchasing = purchaseMutation.isPending && purchaseMutation.variables?.booking.id === booking.id;
     const cancelling = cancelMutation.isPending && cancelMutation.variables === booking.id;
     const failed =
-      (purchaseMutation.isError && purchaseMutation.variables?.id === booking.id && purchaseMutation.error) ||
+      (purchaseMutation.isError && purchaseMutation.variables?.booking.id === booking.id && purchaseMutation.error) ||
       (cancelMutation.isError && cancelMutation.variables === booking.id && cancelMutation.error);
 
     return (
@@ -144,7 +160,7 @@ export function MyBookingsPage() {
         aside={
           <>
             {getStatusBadge(booking.status)}
-            <span className={styles.price}>{formatPrice(booking.total_amount)}</span>
+            <span className={styles.price}>{total}</span>
           </>
         }
       >
@@ -153,9 +169,9 @@ export function MyBookingsPage() {
           {booking.event_date && <span>{formatTime(booking.event_date)}</span>}
           {booking.venue_name && <span>{booking.venue_name}</span>}
         </p>
-        {booking.seat_number && (
+        {seats && (
           <p className={styles.seat}>
-            <span className={styles.seatLabel}>Seat</span> {booking.seat_number}
+            <span className={styles.seatLabel}>{group.length > 1 ? 'Seats' : 'Seat'}</span> {seats}
           </p>
         )}
 
@@ -166,11 +182,11 @@ export function MyBookingsPage() {
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => purchaseMutation.mutate(booking)}
+                onClick={() => purchaseMutation.mutate({ booking, seats })}
                 isLoading={purchasing}
                 disabled={cancelling}
               >
-                Pay {formatPrice(booking.total_amount)}
+                Pay {total}
               </Button>
               <Button
                 variant="ghost"
@@ -179,7 +195,7 @@ export function MyBookingsPage() {
                 isLoading={cancelling}
                 disabled={purchasing}
               >
-                Release seat
+                {group.length > 1 ? 'Release seats' : 'Release seat'}
               </Button>
             </div>
           </div>
@@ -211,12 +227,12 @@ export function MyBookingsPage() {
 
       {bookings && bookings.length > 0 ? (
         <>
-          {active.length > 0 && <div className={styles.bookingsList}>{active.map(renderBooking)}</div>}
+          {active.length > 0 && <div className={styles.bookingsList}>{groupsOf(active).map(renderGroup)}</div>}
 
           {past.length > 0 && (
             <section className={styles.pastSection}>
               <h2 className={styles.pastTitle}>Past</h2>
-              <div className={styles.bookingsList}>{past.map(renderBooking)}</div>
+              <div className={styles.bookingsList}>{groupsOf(past).map(renderGroup)}</div>
             </section>
           )}
         </>

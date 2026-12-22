@@ -17,6 +17,7 @@ const (
 
 type Booking struct {
 	ID          uuid.UUID     `json:"id" db:"id"`
+	GroupID     uuid.UUID     `json:"group_id" db:"group_id"` // shared by seats reserved together
 	UserID      uuid.UUID     `json:"user_id" db:"user_id"`
 	EventID     uuid.UUID     `json:"event_id" db:"event_id"`
 	SeatID      uuid.UUID     `json:"seat_id" db:"seat_id"`
