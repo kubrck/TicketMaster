@@ -17,7 +17,16 @@
 }
 
 .button {
-  display: flex;
-  justify-content: center;
-  min-height: 44px; /* Google's large button, so the card doesn't jump when it loads */
+  height: 40px; /* Google's large button, so the card doesn't jump when it loads */
+  color-scheme: light; /* same as Google's frame, or the browser paints it white in dark mode */
+  opacity: 0;
+  /* Google briefly shows two buttons while it swaps them; the margin leaves room for its focus ring */
+  display: flow-root;
+  overflow: clip;
+  overflow-clip-margin: 2px;
+}
+
+.ready {
+  opacity: 1;
+  transition: opacity var(--transition-fast);
 }

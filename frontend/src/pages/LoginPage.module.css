@@ -10,11 +10,23 @@
 
 .card {
   width: 100%;
-  max-width: 26rem;
+  max-width: 28rem;
   border: 1.5px solid var(--ink);
   border-top: 0.5rem solid var(--ink);
   border-radius: var(--radius-md);
   box-shadow: 6px 6px 0 var(--ink);
+}
+
+.header {
+  padding: 2.25rem 2rem 0;
+}
+
+.title {
+  font-size: clamp(2.5rem, 11vw, 3.25rem); /* one line on a phone */
+}
+
+.content {
+  padding: 1.75rem 2rem;
 }
 
 .form {
@@ -39,7 +51,7 @@
 
 .footer {
   border-top: 1px dashed var(--line-strong);
-  padding-top: 1.125rem;
+  padding: 1.25rem 2rem 1.5rem;
   text-align: center;
   color: var(--ink-2);
   font-size: 0.9375rem;

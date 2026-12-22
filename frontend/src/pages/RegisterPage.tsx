@@ -7,7 +7,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { Button, Input, Card } from '@/components/ui';
 import { GoogleSignInButton } from '@/components/GoogleSignInButton';
-import styles from './RegisterPage.module.css';
+import styles from './LoginPage.module.css'; // the two pages look the same
 
 export function RegisterPage() {
   const navigate = useNavigate();
@@ -54,14 +54,14 @@ export function RegisterPage() {
   return (
     <div className={styles.container}>
       <Card className={styles.card}>
-        <Card.Header>
-          <Card.Title>Get your seat</Card.Title>
+        <Card.Header className={styles.header}>
+          <Card.Title className={styles.title}>Get your seat</Card.Title>
           <Card.Description>
             Create an account to reserve seats. It takes a minute.
           </Card.Description>
         </Card.Header>
         
-        <Card.Content>
+        <Card.Content className={styles.content}>
           <form onSubmit={handleSubmit} className={styles.form}>
             {error && (
               <div className={styles.error}>

@@ -44,14 +44,14 @@ export function LoginPage() {
   return (
     <div className={styles.container}>
       <Card className={styles.card}>
-        <Card.Header>
-          <Card.Title>Welcome back</Card.Title>
+        <Card.Header className={styles.header}>
+          <Card.Title className={styles.title}>Welcome back</Card.Title>
           <Card.Description>
             Log in to reserve seats and see your tickets.
           </Card.Description>
         </Card.Header>
         
-        <Card.Content>
+        <Card.Content className={styles.content}>
           <form onSubmit={handleSubmit} className={styles.form}>
             {error && (
               <div className={styles.error}>

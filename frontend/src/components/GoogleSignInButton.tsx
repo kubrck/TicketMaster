@@ -3,7 +3,7 @@
  * which the API verifies before signing the user in. Renders nothing without VITE_GOOGLE_CLIENT_ID.
  */
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import styles from './GoogleSignInButton.module.css';
 
 interface GoogleId {
@@ -42,6 +42,7 @@ interface Props {
 
 export function GoogleSignInButton({ text, onCredential, onError }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  const [ready, setReady] = useState(false);
   // Google keeps the first callback it is given, so route it through a ref to always call the latest props.
   const handlers = useRef({ onCredential, onError });
   useEffect(() => {
@@ -51,6 +52,7 @@ export function GoogleSignInButton({ text, onCredential, onError }: Props) {
   useEffect(() => {
     if (!CLIENT_ID) return;
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
     loadGoogle()
       .then(() => {
         if (cancelled || !ref.current || !window.google) return;
@@ -60,15 +62,26 @@ export function GoogleSignInButton({ text, onCredential, onError }: Props) {
         });
         window.google.accounts.id.renderButton(ref.current, {
           text,
-          theme: document.documentElement.dataset.theme === 'light' ? 'outline' : 'filled_black',
+          theme: 'outline', // white: fits both of our themes, so switching needs no redraw
+          logo_alignment: 'center',
           size: 'large',
           shape: 'rectangular',
           width: ref.current.offsetWidth || 320,
         });
+        // Google draws the button before its styles arrive, as a giant logo: stay hidden until it
+        // has the size of a button, but for 3 s at most.
+        const giveUp = Date.now() + 3000;
+        const showWhenDrawn = () => {
+          const height = (ref.current?.firstElementChild as HTMLElement | null)?.offsetHeight ?? 0;
+          if ((height > 0 && height <= 44) || Date.now() > giveUp) setReady(true);
+          else timer = setTimeout(showWhenDrawn, 50);
+        };
+        showWhenDrawn();
       })
       .catch((err: Error) => handlers.current.onError(err.message));
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [text]);
 
@@ -76,7 +89,7 @@ export function GoogleSignInButton({ text, onCredential, onError }: Props) {
   return (
     <>
       <div className={styles.divider}><span>or</span></div>
-      <div ref={ref} className={styles.button} />
+      <div ref={ref} className={`${styles.button} ${ready ? styles.ready : ''}`} />
     </>
   );
 }
