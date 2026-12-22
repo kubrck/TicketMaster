@@ -136,6 +136,13 @@ export interface ReserveSeatRequest {
 // ReserveResponse: 202 { job_id } when the queue is on, else 201 with the Booking itself
 export type ReserveResponse = { job_id: string; message: string } | Booking;
 
+// A user's place on an event's waitlist (position 0 = not in line), and the seat offered to them
+export interface WaitlistStatus {
+  position: number;
+  length: number;
+  offer: { seat_number: string; expires_at: string } | null;
+}
+
 // JobStatus is what we get when checking async job status
 export interface JobStatus {
   job_id: string;

@@ -7,7 +7,15 @@ import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getEvent, getEventSeats } from '@/services/events';
 import { WS_URL } from '@/services/api';
-import { MAX_TICKETS, reserveSeat, reserveSeats, waitForJobCompletion } from '@/services/bookings';
+import {
+  MAX_TICKETS,
+  getWaitlistStatus,
+  joinWaitlist,
+  leaveWaitlist,
+  reserveSeat,
+  reserveSeats,
+  waitForJobCompletion,
+} from '@/services/bookings';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui';
 import type { Seat, SeatStatusType } from '@/types';
@@ -35,6 +43,13 @@ export function EventDetailPage() {
     refetchInterval: 30000, // fallback only; live updates arrive over the WebSocket below
   });
 
+  const { data: waitlist } = useQuery({
+    queryKey: ['waitlist', id],
+    queryFn: () => getWaitlistStatus(id!),
+    enabled: !!id && isAuthenticated,
+    refetchInterval: 30000,
+  });
+
   // Read from the live map, so a seat someone else takes drops out of the selection
   const selectedSeats = (seatsData?.seats ?? []).filter(
     (seat) => seat.status === 'available' && selectedIds.includes(seat.id)
@@ -52,6 +67,7 @@ export function EventDetailPage() {
     const refresh = () => {
       queryClient.invalidateQueries({ queryKey: ['seats', id] });
       queryClient.invalidateQueries({ queryKey: ['event', id] });
+      queryClient.invalidateQueries({ queryKey: ['waitlist', id] });
     };
     const connect = () => {
       ws = new WebSocket(WS_URL);
@@ -102,6 +118,16 @@ export function EventDetailPage() {
       // The seat may have just been taken; show the current map
       queryClient.invalidateQueries({ queryKey: ['seats', id] });
       setReservationError(error instanceof Error ? error.message : 'Reservation failed');
+    },
+  });
+
+  const waitlistMutation = useMutation({
+    mutationFn: (join: boolean) => (join ? joinWaitlist(id!) : leaveWaitlist(id!)),
+    onMutate: () => setReservationError(''),
+    onError: (error) => setReservationError(error instanceof Error ? error.message : 'Could not update the waitlist'),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['seats', id] });
+      return queryClient.invalidateQueries({ queryKey: ['waitlist', id] });
     },
   });
 
@@ -183,6 +209,11 @@ export function EventDetailPage() {
     const row = rowOf(seat);
     ((sections[section] ??= {})[row] ??= []).push(seat);
   }
+
+  const noneAvailable = seats.length > 0 && !seats.some((seat) => seat.status === 'available');
+  const someHeld = seats.some((seat) => seat.status === 'reserved'); // these can still come back
+  const waiting = !!waitlist && waitlist.position > 0;
+  const offer = waitlist?.offer;
 
   const date = new Date(event.event_date);
   const dateText = date.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
@@ -306,23 +337,52 @@ export function EventDetailPage() {
                 <p className={styles.reservationError} role="alert">{reservationError}</p>
               )}
 
-              <Button
-                variant="secondary"
-                size="lg"
-                className={styles.reserveButton}
-                onClick={handleReserve}
-                disabled={(isAuthenticated && selectedSeats.length === 0) || reserveMutation.isPending}
-                isLoading={reserveMutation.isPending}
-              >
-                {!isAuthenticated
-                  ? 'Log in to reserve'
-                  : selectedSeats.length > 1
-                    ? `Reserve ${selectedSeats.length} seats`
-                    : selectedSeats.length === 1
-                      ? 'Reserve this seat'
-                      : 'Choose a seat first'}
-              </Button>
-              <p className={styles.holdNote}>Up to {MAX_TICKETS} per person. Held for 10 minutes once reserved.</p>
+              <p className={styles.waitlistNote} role="status">
+                {offer
+                  ? `Seat ${offer.seat_number} came back and is yours until ${new Date(offer.expires_at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}.`
+                  : waiting && `You’re number ${waitlist.position} of ${waitlist.length} on the waitlist.`}
+              </p>
+
+              {offer && selectedSeats.length === 0 ? (
+                <Button variant="secondary" size="lg" className={styles.reserveButton} onClick={() => navigate('/my-bookings')}>
+                  Pay for seat {offer.seat_number}
+                </Button>
+              ) : isAuthenticated && noneAvailable ? (
+                <Button
+                  variant="secondary"
+                  size="lg"
+                  className={styles.reserveButton}
+                  onClick={() => waitlistMutation.mutate(!waiting)}
+                  disabled={(!waiting && !someHeld) || waitlistMutation.isPending}
+                  isLoading={waitlistMutation.isPending}
+                >
+                  {waiting ? 'Leave the waitlist' : someHeld ? 'Join the waitlist' : 'Sold out'}
+                </Button>
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="lg"
+                  className={styles.reserveButton}
+                  onClick={handleReserve}
+                  disabled={(isAuthenticated && selectedSeats.length === 0) || reserveMutation.isPending}
+                  isLoading={reserveMutation.isPending}
+                >
+                  {!isAuthenticated
+                    ? 'Log in to reserve'
+                    : selectedSeats.length > 1
+                      ? `Reserve ${selectedSeats.length} seats`
+                      : selectedSeats.length === 1
+                        ? 'Reserve this seat'
+                        : 'Choose a seat first'}
+                </Button>
+              )}
+              <p className={styles.holdNote}>
+                {!noneAvailable || offer
+                  ? `Up to ${MAX_TICKETS} per person. Held for 10 minutes once reserved.`
+                  : someHeld
+                    ? 'Some seats are held but not paid for. If one comes back, the next person in line gets 10 minutes to pay.'
+                    : 'Every seat has been paid for.'}
+              </p>
             </div>
           </div>
         </aside>

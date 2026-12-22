@@ -35,6 +35,9 @@ var (
 	ErrNotReserved        = repository.ErrBookingNotReserved
 	ErrBookingExpired     = repository.ErrBookingExpired
 	ErrTicketLimit        = repository.ErrTicketLimitReached
+	ErrSeatsAvailable     = repository.ErrSeatsAvailable
+	ErrSoldOut            = repository.ErrSoldOut
+	ErrAlreadyHolding     = repository.ErrAlreadyHolding
 	ErrUnauthorized       = errors.New("unauthorized")
 	ErrOnlyReservedCancel = errors.New("only reserved bookings can be cancelled")
 	ErrNoSeatsRequested   = errors.New("no seats requested")
@@ -59,8 +62,9 @@ type BookingStore interface {
 	ExtendReservation(id uuid.UUID, extendUntil time.Time) ([]*models.Booking, error)
 	CompletePurchase(id uuid.UUID) ([]*models.Booking, error)
 	CompletePaidPurchase(id uuid.UUID) ([]*models.Booking, error)
-	CancelReservation(id uuid.UUID) ([]*models.Booking, error)
-	ReleaseExpiredReservation(id uuid.UUID) ([]*models.Booking, error)
+	// These also hand the freed seats to the waitlist, returning the holds made for it.
+	CancelReservation(id uuid.UUID, offerUntil time.Time) (released, offers []*models.Booking, err error)
+	ReleaseExpiredReservation(id uuid.UUID, offerUntil time.Time) (released, offers []*models.Booking, err error)
 }
 
 // PaymentGateway is the payment provider BookingService needs; PaymentService is the Razorpay one.
@@ -134,12 +138,20 @@ func (s *BookingService) BulkReserve(ctx context.Context, userID uuid.UUID, req 
 // reserve holds the seats in one transaction. Everything after it runs only once they are
 // committed, so live seat maps never show a hold that was rolled back.
 func (s *BookingService) reserve(ctx context.Context, userID, eventID uuid.UUID, seatNumbers []string) ([]*models.Booking, error) {
-	expiresAt := time.Now().Add(s.config.Booking.ReservationTimeout())
-	bookings, err := s.bookingRepo.CreateReservations(userID, eventID, seatNumbers, expiresAt)
+	bookings, err := s.bookingRepo.CreateReservations(userID, eventID, seatNumbers, s.newHoldExpiry())
 	if err != nil {
 		return nil, err // shown to the user as is
 	}
+	s.afterHeld(ctx, bookings)
+	return bookings, nil
+}
 
+func (s *BookingService) newHoldExpiry() time.Time {
+	return time.Now().Add(s.config.Booking.ReservationTimeout())
+}
+
+// afterHeld runs once seats were held, by a buyer or for the waitlist, after the commit.
+func (s *BookingService) afterHeld(ctx context.Context, bookings []*models.Booking) {
 	if s.expiryQueue != nil {
 		for _, booking := range bookings {
 			if err := s.expiryQueue.Add(ctx, booking.ID.String(), booking.ExpiresAt); err != nil {
@@ -148,13 +160,11 @@ func (s *BookingService) reserve(ctx context.Context, userID, eventID uuid.UUID,
 		}
 	}
 
-	s.markSeatReadPrimary(ctx, userID, eventID)
-	s.invalidateCache(ctx, eventID)
 	for _, booking := range bookings {
+		s.markSeatReadPrimary(ctx, booking.UserID, booking.EventID)
+		s.invalidateCache(ctx, booking.EventID)
 		s.publishEvent(ctx, "booking.reserved", booking, map[string]interface{}{"source": "booking_service"})
 	}
-
-	return bookings, nil
 }
 
 // StartPayment returns the Razorpay order the browser's checkout pays, and extends the hold
@@ -165,7 +175,7 @@ func (s *BookingService) StartPayment(ctx context.Context, userID, bookingID uui
 		return nil, err
 	}
 	if booking.Status != models.BookingStatusReserved {
-		return nil, ErrNotReserved
+		return nil, notHeldError(booking)
 	}
 	group, err := s.extendHold(ctx, booking, paymentEntryExtension)
 	if err != nil {
@@ -190,7 +200,7 @@ func (s *BookingService) PurchaseBooking(ctx context.Context, userID, bookingID 
 	}
 
 	if booking.Status != models.BookingStatusReserved {
-		return nil, ErrNotReserved
+		return nil, notHeldError(booking)
 	}
 	if time.Now().After(booking.ExpiresAt) {
 		_ = s.ReleaseExpiredBooking(ctx, booking)
@@ -218,7 +228,7 @@ func (s *BookingService) completePaidBooking(ctx context.Context, booking *model
 	}
 	if booking.PaymentIntentID == nil || strings.TrimSpace(*booking.PaymentIntentID) == "" {
 		if booking.Status != models.BookingStatusReserved {
-			return nil, ErrNotReserved
+			return nil, notHeldError(booking)
 		}
 		return nil, ErrPaymentIntentMissing
 	}
@@ -282,6 +292,14 @@ func (s *BookingService) findOwnBooking(userID, bookingID uuid.UUID) (*models.Bo
 		return nil, ErrUnauthorized
 	}
 	return booking, nil
+}
+
+// notHeldError says why a booking that isn't reserved can't be paid for.
+func notHeldError(booking *models.Booking) error {
+	if booking.Status == models.BookingStatusExpired {
+		return ErrBookingExpired
+	}
+	return ErrNotReserved
 }
 
 // extendHold keeps a reservation, and those made with it, alive for at least d more (never shortens it).
@@ -369,7 +387,7 @@ func (s *BookingService) ReleaseExpiredBooking(ctx context.Context, booking *mod
 		_, err := s.completePaidBooking(ctx, booking)
 		return err
 	}
-	released, err := s.bookingRepo.ReleaseExpiredReservation(booking.ID)
+	released, offers, err := s.bookingRepo.ReleaseExpiredReservation(booking.ID, s.newHoldExpiry())
 	if err != nil {
 		if errors.Is(err, repository.ErrBookingNotReserved) {
 			return nil
@@ -378,6 +396,7 @@ func (s *BookingService) ReleaseExpiredBooking(ctx context.Context, booking *mod
 	}
 
 	s.afterHoldEnded(ctx, released, "booking.expired")
+	s.afterHeld(ctx, offers)
 	return nil
 }
 
@@ -411,7 +430,7 @@ func (s *BookingService) CancelBooking(ctx context.Context, userID, bookingID uu
 		return ErrOnlyReservedCancel // it was paid, so it is a purchase now
 	}
 
-	cancelled, err := s.bookingRepo.CancelReservation(bookingID)
+	cancelled, offers, err := s.bookingRepo.CancelReservation(bookingID, s.newHoldExpiry())
 	if err != nil {
 		if errors.Is(err, repository.ErrBookingNotReserved) {
 			return ErrOnlyReservedCancel
@@ -420,6 +439,7 @@ func (s *BookingService) CancelBooking(ctx context.Context, userID, bookingID uu
 	}
 
 	s.afterHoldEnded(ctx, cancelled, "booking.cancelled")
+	s.afterHeld(ctx, offers)
 	return nil
 }
 

@@ -10,6 +10,7 @@ import type {
   JobStatus,
   PurchaseRequest,
   StartPaymentResponse,
+  WaitlistStatus,
 } from '@/types';
 
 /**
@@ -29,6 +30,19 @@ export const MAX_TICKETS = 10;
  */
 export async function reserveSeats(eventId: string, seatNumbers: string[]): Promise<void> {
   await api.post('/bookings/bulk-reserve', { event_id: eventId, seat_numbers: seatNumbers });
+}
+
+/** Your place in line for a full event, and the seat held for you if one came back. */
+export async function getWaitlistStatus(eventId: string): Promise<WaitlistStatus> {
+  return (await api.get<WaitlistStatus>(`/events/${eventId}/waitlist`)).data;
+}
+
+export async function joinWaitlist(eventId: string): Promise<void> {
+  await api.post(`/events/${eventId}/waitlist`);
+}
+
+export async function leaveWaitlist(eventId: string): Promise<void> {
+  await api.delete(`/events/${eventId}/waitlist`);
 }
 
 /**

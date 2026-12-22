@@ -21,22 +21,22 @@ export function MyBookingsPage() {
     queryKey: ['myBookings'],
     queryFn: getMyBookings,
     enabled: isAuthenticated,
+    // Refetch when the next hold runs out, then every 5 s until the server has released it
+    refetchInterval: ({ state }) => {
+      const holds = (state.data ?? []).filter((b) => b.status === 'reserved');
+      if (holds.length === 0) return false;
+      const nextEnd = Math.min(...holds.map((b) => new Date(b.expires_at).getTime()));
+      return Math.max(5_000, nextEnd - Date.now());
+    },
+    refetchOnWindowFocus: true, // the interval pauses while the tab is hidden
   });
+  // After any attempt, failed ones too: a refusal usually means the booking changed meanwhile
+  const refreshBookings = () => queryClient.invalidateQueries({ queryKey: ['myBookings'] });
 
   const cancelMutation = useMutation({
     mutationFn: cancelBooking,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['myBookings'] });
-    },
+    onSettled: refreshBookings,
   });
-
-  const recordPurchase = async (bookingId: string, attemptKey: string) => {
-    try {
-      await purchaseBooking({ booking_id: bookingId, payment_method: 'card' }, attemptKey);
-    } finally {
-      queryClient.invalidateQueries({ queryKey: ['myBookings'] });
-    }
-  };
 
   // Pay: open Razorpay's checkout, then record the purchase. Skips the checkout when payments
   // are simulated, or when this order was already paid (the browser closed before recording).
@@ -55,8 +55,9 @@ export function MyBookingsPage() {
           name: user?.full_name,
         });
       }
-      await recordPurchase(booking.id, attemptKey);
+      await purchaseBooking({ booking_id: booking.id, payment_method: 'card' }, attemptKey);
     },
+    onSettled: refreshBookings,
   });
 
   // Ticks so the "min left to pay" countdown stays current

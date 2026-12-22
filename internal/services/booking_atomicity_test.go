@@ -28,6 +28,7 @@ func atomicityConfig(t *testing.T) *config.Config {
 	if err := database.Connect(cfg); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	t.Cleanup(func() { _ = database.Close() }) // or the tests together use up Postgres's connections
 	return cfg
 }
 
@@ -200,7 +201,7 @@ func TestGroupBoughtTogether(t *testing.T) {
 	}
 
 	// Both free again: a late payment gets both.
-	if _, err := repo.CancelReservation(other.ID); err != nil {
+	if _, _, err := repo.CancelReservation(other.ID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.PurchaseBooking(ctx, buyers[0], paid[1].ID); err != nil {

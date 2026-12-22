@@ -3,7 +3,7 @@
 A high-concurrency event ticketing system built with Go, PostgreSQL, and Redis.
 
 - **Concurrency Control**: Database transactions with optimistic/pessimistic locking
-- **Virtual Waiting Room**: Rate limiting and queue management
+- **Waitlist**: a held seat that comes back goes to the first person in line, in the same transaction
 - **Caching**: Redis-based caching for event details
 - **Booking Lifecycle**: Reserve → Purchase → Release with automatic timeout
 
@@ -35,7 +35,7 @@ A high-concurrency event ticketing system built with Go, PostgreSQL, and Redis.
 - Database transactions with row-level locking
 - Redis caching for event data
 - Rate limiting for high-traffic scenarios
-- Virtual waiting room for ticket drops
+- Waitlist for full events: first come, first served, 10 minutes to pay, then the next person
 
 ### Quick Start with Docker
 

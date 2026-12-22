@@ -79,6 +79,16 @@ ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_intent_id VARCHAR(255);
 -- Seats reserved together share a group: they are paid, cancelled and expired together. Older rows each get their own.
 ALTER TABLE bookings ADD COLUMN IF NOT EXISTS group_id UUID NOT NULL DEFAULT uuid_generate_v4();
 CREATE INDEX IF NOT EXISTS idx_bookings_group_id ON bookings(group_id);
+-- People waiting for a seat to come back; place gives the order. A row is deleted when its owner is offered a seat.
+CREATE TABLE IF NOT EXISTS waitlist_entries (
+    place BIGINT GENERATED ALWAYS AS IDENTITY,
+    event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (event_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_waitlist_entries_order ON waitlist_entries(event_id, place);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS from_waitlist BOOLEAN NOT NULL DEFAULT false;
 -- The database itself refuses a second active booking for a seat, whatever the application code does.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_one_active_per_seat ON bookings(seat_id) WHERE status IN ('reserved', 'purchased');
 -- Google sign-in: the account's stable Google ID (the token's sub). Google-only users have an empty password_hash, which never matches.

@@ -25,7 +25,7 @@ func TestWriteBookingError(t *testing.T) {
 	}{
 		{services.ErrSeatNotFound, 404, "seat not found"},
 		{services.ErrUnauthorized, 404, "booking not found"},
-		{services.ErrBookingExpired, 409, "expired"},
+		{services.ErrBookingExpired, 409, "hold ran out"},
 		{fmt.Errorf("wrapped: %w", services.ErrTicketLimit), 409, "ticket limit"},
 		{services.ErrPaymentNotCompleted, 402, "not been completed"},
 		{fmt.Errorf("%w: get order: timeout", services.ErrPaymentFailed), 502, "try again"},

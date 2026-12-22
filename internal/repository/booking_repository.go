@@ -15,8 +15,8 @@ import (
 var (
 	ErrBookingNotFound    = errors.New("booking not found")
 	ErrNoAvailableSeats   = errors.New("no available seats")
-	ErrBookingNotReserved = errors.New("booking is not in reserved status")
-	ErrBookingExpired     = errors.New("booking has expired")
+	ErrBookingNotReserved = errors.New("this booking is no longer on hold")
+	ErrBookingExpired     = errors.New("your hold ran out, so this booking can no longer be paid for")
 	ErrTicketLimitReached = fmt.Errorf("ticket limit reached: at most %d tickets per event", MaxTicketsPerUser)
 )
 
@@ -28,7 +28,7 @@ type BookingRepository struct{}
 
 const bookingSelectColumns = `
 	id, group_id, user_id, event_id, seat_id, status, total_amount,
-	reserved_at, purchased_at, expires_at, created_at, updated_at, payment_intent_id`
+	reserved_at, purchased_at, expires_at, created_at, updated_at, payment_intent_id, from_waitlist`
 
 func NewBookingRepository() *BookingRepository {
 	return &BookingRepository{}
@@ -78,18 +78,7 @@ func (r *BookingRepository) CreateReservations(userID, eventID uuid.UUID, seatNu
 		return nil, err
 	}
 
-	// Locking the buyer's row makes one buyer's parallel requests count one at a time, so they
-	// can't all see "9 held" and overshoot the limit. Different buyers never wait on each other.
-	// The count must be its own statement: a statement's snapshot is taken when it starts, so a
-	// count in the locking statement would miss the booking committed while it waited.
-	if _, err := tx.Exec(`SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
-		return nil, err
-	}
-	var held int
-	err = tx.QueryRow(`
-		SELECT count(*) FROM bookings
-		WHERE user_id = $1 AND event_id = $2 AND status IN ('reserved', 'purchased')
-	`, userID, eventID).Scan(&held)
+	held, err := lockAndCountTicketsTx(tx, userID, eventID)
 	if err != nil {
 		return nil, err
 	}
@@ -100,43 +89,13 @@ func (r *BookingRepository) CreateReservations(userID, eventID uuid.UUID, seatNu
 	groupID := uuid.New()
 	bookings := make([]*models.Booking, 0, len(seatNumbers))
 	for _, seatNumber := range seatNumbers {
-		seat, err := reserveSeatTx(tx, eventID, seatNumber, expiresAt)
-		if err != nil {
-			return nil, err
-		}
-
-		now := time.Now()
-		booking := &models.Booking{
-			ID:          uuid.New(),
+		booking, err := holdSeatTx(tx, seatNumber, models.Booking{
 			GroupID:     groupID,
 			UserID:      userID,
 			EventID:     eventID,
-			SeatID:      seat.ID,
-			Status:      models.BookingStatusReserved,
 			TotalAmount: ticketPrice,
-			ReservedAt:  now,
 			ExpiresAt:   expiresAt,
-			CreatedAt:   now,
-			UpdatedAt:   now,
-		}
-
-		err = tx.QueryRow(`
-			INSERT INTO bookings (id, group_id, user_id, event_id, seat_id, status, total_amount, reserved_at, expires_at, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-			RETURNING id, created_at, updated_at
-		`,
-			booking.ID,
-			booking.GroupID,
-			booking.UserID,
-			booking.EventID,
-			booking.SeatID,
-			booking.Status,
-			booking.TotalAmount,
-			booking.ReservedAt,
-			booking.ExpiresAt,
-			booking.CreatedAt,
-			booking.UpdatedAt,
-		).Scan(&booking.ID, &booking.CreatedAt, &booking.UpdatedAt)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -148,6 +107,59 @@ func (r *BookingRepository) CreateReservations(userID, eventID uuid.UUID, seatNu
 	}
 
 	return bookings, nil
+}
+
+// lockAndCountTicketsTx returns how many seats a buyer holds or owns for an event. The lock makes
+// one buyer's parallel requests count one at a time, so they can't all see "9 held" and overshoot
+// the limit. It is per buyer and event, not the user's row: two events giving seats to the same
+// waiting people in a different order would deadlock on the rows.
+func lockAndCountTicketsTx(tx *sql.Tx, userID, eventID uuid.UUID) (held int, err error) {
+	// The count must be its own statement: a statement's snapshot is taken when it starts, so a
+	// count in the locking statement would miss the booking committed while it waited.
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, userID.String()+eventID.String()); err != nil {
+		return 0, err
+	}
+	err = tx.QueryRow(`
+		SELECT count(*) FROM bookings
+		WHERE user_id = $1 AND event_id = $2 AND status IN ('reserved', 'purchased')
+	`, userID, eventID).Scan(&held)
+	return held, err
+}
+
+// holdSeatTx reserves one available seat and inserts booking for it, filling in the rest.
+func holdSeatTx(tx *sql.Tx, seatNumber string, booking models.Booking) (*models.Booking, error) {
+	seat, err := reserveSeatTx(tx, booking.EventID, seatNumber, booking.ExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	booking.ID = uuid.New()
+	booking.SeatID = seat.ID
+	booking.Status = models.BookingStatusReserved
+	booking.ReservedAt, booking.CreatedAt, booking.UpdatedAt = now, now, now
+	err = tx.QueryRow(`
+		INSERT INTO bookings (id, group_id, user_id, event_id, seat_id, status, total_amount, reserved_at, expires_at, created_at, updated_at, from_waitlist)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		RETURNING id, created_at, updated_at
+	`,
+		booking.ID,
+		booking.GroupID,
+		booking.UserID,
+		booking.EventID,
+		booking.SeatID,
+		booking.Status,
+		booking.TotalAmount,
+		booking.ReservedAt,
+		booking.ExpiresAt,
+		booking.CreatedAt,
+		booking.UpdatedAt,
+		booking.FromWaitlist,
+	).Scan(&booking.ID, &booking.CreatedAt, &booking.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &booking, nil
 }
 
 func (r *BookingRepository) FindByID(id uuid.UUID) (*models.Booking, error) {
@@ -175,6 +187,7 @@ func (r *BookingRepository) FindByID(id uuid.UUID) (*models.Booking, error) {
 		&booking.CreatedAt,
 		&booking.UpdatedAt,
 		&paymentIntentID,
+		&booking.FromWaitlist,
 	)
 
 	if err != nil {
@@ -224,7 +237,7 @@ func (r *BookingRepository) FindByUserID(userID uuid.UUID) ([]*models.BookingWit
 	query := `
 		SELECT 
 			b.id, b.group_id, b.user_id, b.event_id, b.seat_id, b.status, b.total_amount, 
-			b.reserved_at, b.purchased_at, b.expires_at, b.created_at, b.updated_at, b.payment_intent_id,
+			b.reserved_at, b.purchased_at, b.expires_at, b.created_at, b.updated_at, b.payment_intent_id, b.from_waitlist,
 			e.title as event_title, e.event_date,
 			s.seat_number, v.name as venue_name
 		FROM bookings b
@@ -260,6 +273,7 @@ func (r *BookingRepository) FindByUserID(userID uuid.UUID) ([]*models.BookingWit
 			&booking.CreatedAt,
 			&booking.UpdatedAt,
 			&paymentIntentID,
+			&booking.FromWaitlist,
 			&booking.EventTitle,
 			&booking.EventDate,
 			&booking.SeatNumber,
@@ -338,24 +352,50 @@ func (r *BookingRepository) ExtendReservation(id uuid.UUID, extendUntil time.Tim
 	})
 }
 
-// ReleaseExpiredReservation frees a held group's seats once its time is up.
-func (r *BookingRepository) ReleaseExpiredReservation(id uuid.UUID) ([]*models.Booking, error) {
-	return updateGroup(id, func(tx *sql.Tx, group []*models.Booking) error {
-		if group[0].Status != models.BookingStatusReserved || time.Now().Before(group[0].ExpiresAt) {
-			return ErrBookingNotReserved
-		}
-		return setGroupStatusTx(tx, group, models.BookingStatusExpired, models.SeatStatusReserved, models.SeatStatusAvailable)
-	})
+// ReleaseExpiredReservation frees a held group's seats once its time is up, and holds them until
+// offerUntil for the first people on the waitlist, if there are any. It returns those offers too.
+func (r *BookingRepository) ReleaseExpiredReservation(id uuid.UUID, offerUntil time.Time) (released, offers []*models.Booking, err error) {
+	return releaseGroup(id, models.BookingStatusExpired, offerUntil)
 }
 
-// CancelReservation frees a held group's seats at the buyer's request.
-func (r *BookingRepository) CancelReservation(id uuid.UUID) ([]*models.Booking, error) {
-	return updateGroup(id, func(tx *sql.Tx, group []*models.Booking) error {
-		if group[0].Status != models.BookingStatusReserved {
-			return ErrBookingNotReserved
-		}
-		return setGroupStatusTx(tx, group, models.BookingStatusCancelled, models.SeatStatusReserved, models.SeatStatusAvailable)
-	})
+// CancelReservation does the same as ReleaseExpiredReservation at the buyer's request.
+func (r *BookingRepository) CancelReservation(id uuid.UUID, offerUntil time.Time) (released, offers []*models.Booking, err error) {
+	return releaseGroup(id, models.BookingStatusCancelled, offerUntil)
+}
+
+func releaseGroup(id uuid.UUID, status models.BookingStatus, offerUntil time.Time) (released, offers []*models.Booking, err error) {
+	booking, err := NewBookingRepository().FindByID(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	tx, err := database.DB.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	// The event first, then its bookings: the same order as deleting an event.
+	ticketPrice, err := lockEventTx(tx, booking.EventID)
+	if err != nil {
+		return nil, nil, err
+	}
+	group, err := lockGroupTx(tx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if group[0].Status != models.BookingStatusReserved {
+		return nil, nil, ErrBookingNotReserved
+	}
+	if status == models.BookingStatusExpired && time.Now().Before(group[0].ExpiresAt) {
+		return nil, nil, ErrBookingNotReserved // extended meanwhile
+	}
+	if err := setGroupStatusTx(tx, group, status, models.SeatStatusReserved, models.SeatStatusAvailable); err != nil {
+		return nil, nil, err
+	}
+	if offers, err = offerSeatsTx(tx, booking.EventID, ticketPrice, group, offerUntil); err != nil {
+		return nil, nil, err
+	}
+	return group, offers, tx.Commit()
 }
 
 // updateGroup locks a booking's whole group and runs change on it in one transaction.
@@ -366,7 +406,19 @@ func updateGroup(id uuid.UUID, change func(*sql.Tx, []*models.Booking) error) ([
 	}
 	defer tx.Rollback()
 
-	// Ordered, so two transactions locking the same bookings can't deadlock.
+	group, err := lockGroupTx(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := change(tx, group); err != nil {
+		return nil, err
+	}
+	return group, tx.Commit()
+}
+
+// lockGroupTx locks every booking of a group, ordered so that two transactions locking the same
+// bookings can't deadlock.
+func lockGroupTx(tx *sql.Tx, id uuid.UUID) ([]*models.Booking, error) {
 	rows, err := tx.Query(`
 		SELECT `+bookingSelectColumns+`
 		FROM bookings
@@ -384,10 +436,7 @@ func updateGroup(id uuid.UUID, change func(*sql.Tx, []*models.Booking) error) ([
 	if len(group) == 0 {
 		return nil, ErrBookingNotFound
 	}
-	if err := change(tx, group); err != nil {
-		return nil, err
-	}
-	return group, tx.Commit()
+	return group, nil
 }
 
 // setGroupStatusTx moves a locked group to status and its seats from one status to another.
@@ -465,6 +514,7 @@ func scanBookings(rows *sql.Rows) ([]*models.Booking, error) {
 			&booking.CreatedAt,
 			&booking.UpdatedAt,
 			&paymentIntentID,
+			&booking.FromWaitlist,
 		)
 		if err != nil {
 			return nil, err

@@ -93,6 +93,7 @@ func SetupRoutes(
 	venueHandler := handlers.NewVenueHandler(venueService)
 	eventHandler := handlers.NewEventHandler(eventService)
 	bookingHandler := handlers.NewBookingHandler(bookingService, bookingQueue, cfg.Razorpay)
+	waitlistHandler := handlers.NewWaitlistHandler(services.NewWaitlistService(repository.NewWaitlistRepository()))
 	wsHandler := handlers.NewWebSocketHandler(hub)
 
 	authMiddleware := middleware.NewAuthMiddleware(cfg)
@@ -149,6 +150,9 @@ func SetupRoutes(
 		events := protected.Group("/events")
 		events.POST("", authMiddleware.RequireAdmin(), eventHandler.CreateEvent)
 		events.DELETE("/:id", authMiddleware.RequireAdmin(), eventHandler.DeleteEvent)
+		events.GET("/:id/waitlist", waitlistHandler.Status)
+		events.POST("/:id/waitlist", waitlistHandler.Join)
+		events.DELETE("/:id/waitlist", waitlistHandler.Leave)
 
 		bookings := protected.Group("/bookings")
 		admission := rateLimiter.EventAdmissionControl(

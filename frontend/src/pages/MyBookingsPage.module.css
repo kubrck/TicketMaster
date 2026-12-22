@@ -133,6 +133,10 @@
   color: var(--accent);
 }
 
+.actionError::first-letter {
+  text-transform: uppercase; /* API errors start in lower case */
+}
+
 .price {
   font-family: var(--font-mono);
   font-weight: 600;

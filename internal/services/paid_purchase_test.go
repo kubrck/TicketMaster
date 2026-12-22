@@ -69,7 +69,7 @@ func TestCompletePaidPurchase(t *testing.T) {
 
 	// Released, and the seat is still free: it is taken back.
 	released := reserveExpired("R1-S2", 0)
-	if _, err := repo.ReleaseExpiredReservation(released.ID); err != nil {
+	if _, _, err := repo.ReleaseExpiredReservation(released.ID, time.Now()); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 	if b, err := repo.CompletePaidPurchase(released.ID); err != nil || b[0].Status != models.BookingStatusPurchased {
@@ -78,7 +78,7 @@ func TestCompletePaidPurchase(t *testing.T) {
 
 	// Released, and someone else holds the seat now: refused, and their hold is untouched.
 	lost := reserveExpired("R1-S3", 0)
-	if _, err := repo.ReleaseExpiredReservation(lost.ID); err != nil {
+	if _, _, err := repo.ReleaseExpiredReservation(lost.ID, time.Now()); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 	other, err := repo.CreateReservation(buyers[1], eventID, "R1-S3", time.Now().Add(10*time.Minute))
