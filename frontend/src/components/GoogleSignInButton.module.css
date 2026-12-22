@@ -19,14 +19,46 @@
 .button {
   height: 40px; /* Google's large button, so the card doesn't jump when it loads */
   color-scheme: light; /* same as Google's frame, or the browser paints it white in dark mode */
-  opacity: 0;
   /* Google briefly shows two buttons while it swaps them; the margin leaves room for its focus ring */
   display: flow-root;
   overflow: clip;
   overflow-clip-margin: 2px;
 }
 
-.ready {
-  opacity: 1;
-  transition: opacity var(--transition-fast);
+/* Google draws a plain button first and then puts a frame in its place. Our Content-Security-Policy
+   blocks the inline styles of the first one, which would leave a logo as wide as the card. */
+.button [role='button'] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 40px;
+  background: #fff;
+  border: 1px solid #dadce0;
+  border-radius: 4px;
+  color: #3c4043;
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.button [role='button'] > div {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.button [role='button'] svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+
+/* The logo is a square picture cut to a "G"; this is Google's own shape, which is an inline style too */
+.button [role='button'] svg g {
+  clip-path: path('M44.72,20h-20.72v8h11.93l-.09.51c-.51,2.75-2.06,5.08-4.39,6.64-1.97,1.32-4.49,2.1-7.45,2.1-5.73,0-10.58-3.87-12.31-9.07-.44-1.32-.69-2.73-.69-4.18s.25-2.86.69-4.18c1.73-5.2,6.58-9.07,12.31-9.07,3.23,0,6.13,1.11,8.41,3.29l6.31-6.31c-3.81-3.55-8.79-5.73-14.72-5.73C15.4,2,7.96,6.93,4.34,14.12c-1.49,2.97-2.34,6.33-2.34,9.88s.85,6.91,2.34,9.88c3.62,7.19,11.06,12.12,19.66,12.12,5.94,0,10.92-1.97,14.56-5.33,4.16-3.83,6.56-9.47,6.56-16.17,0-1.56-.14-3.06-.4-4.5Z');
+}
+
+.button [id='button-label'] {
+  display: none; /* the same text again, for screen readers */
 }
