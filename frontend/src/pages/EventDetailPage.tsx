@@ -2,11 +2,12 @@
  * EventDetailPage - View event details and select seats
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { checkInWaitingRoom, getEvent, getEventSeats, leaveWaitingRoom } from '@/services/events';
 import { WS_URL } from '@/services/api';
+import { applySeatChanges, type SeatChange } from '@/services/seatMap';
 import {
   MAX_TICKETS,
   getWaitlistStatus,
@@ -18,7 +19,7 @@ import {
 } from '@/services/bookings';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui';
-import type { Seat, SeatStatusType } from '@/types';
+import type { Seat, SeatsResponse, SeatStatusType, WaitlistStatus } from '@/types';
 import styles from './EventDetailPage.module.css';
 
 export function EventDetailPage() {
@@ -29,6 +30,7 @@ export function EventDetailPage() {
   
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [reservationError, setReservationError] = useState('');
+  const seatChanges = useRef(new Map<string, SeatChange>()); // by seat ID
 
   const { data: event, isLoading: eventLoading } = useQuery({
     queryKey: ['event', id],
@@ -52,9 +54,8 @@ export function EventDetailPage() {
 
   const { data: seatsData, isLoading: seatsLoading } = useQuery({
     queryKey: ['seats', id],
-    queryFn: () => getEventSeats(id!),
-    enabled: mayShop,
-    refetchInterval: 30000, // fallback only; live updates arrive over the WebSocket below
+    queryFn: async () => applySeatChanges(await getEventSeats(id!), seatChanges.current),
+    enabled: mayShop, // kept current by the effect below
   });
 
   const { data: waitlist } = useQuery({
@@ -69,12 +70,14 @@ export function EventDetailPage() {
     (seat) => seat.status === 'available' && selectedIds.includes(seat.id)
   );
 
-  // Live seat map: the server pushes a seat_update whenever a seat on this event changes.
+  // Live seat map: loaded once, then the server pushes each seat that changes and only that seat
+  // is updated. Loading it all again on every change would be one request per viewer per booking.
   // If the socket drops (e.g. the free server sleeps), reconnect with backoff: 1 s, 2 s, 4 s … 30 s.
   useEffect(() => {
     if (!id || !mayShop) return;
     let ws: WebSocket;
     let retryTimer: ReturnType<typeof setTimeout>;
+    let catchUpTimer: ReturnType<typeof setTimeout>;
     let attempt = 0;
     let stopped = false;
 
@@ -87,20 +90,38 @@ export function EventDetailPage() {
       ws = new WebSocket(WS_URL);
       ws.onopen = () => {
         ws.send(JSON.stringify({ type: 'subscribe', event_id: id }));
-        if (attempt > 0) refresh(); // catch up on changes missed while disconnected
         attempt = 0;
+        // Changes made before we subscribed were never pushed to us. Wait until the server's
+        // one-second copy of the map can't be older than the subscription, then load it again.
+        catchUpTimer = setTimeout(refresh, 2_000);
       };
-      ws.onmessage = refresh;
+      ws.onmessage = ({ data }) => {
+        const message = JSON.parse(data);
+        if (message.type !== 'seat_update') return;
+        seatChanges.current.set(message.data.seat_id, { status: message.data.status, at: Date.now() });
+        queryClient.setQueryData<SeatsResponse>(['seats', id], (map) => map && applySeatChanges(map, seatChanges.current));
+        // Only someone in line, or holding an offer, can be affected on the waitlist
+        const line = queryClient.getQueryData<WaitlistStatus>(['waitlist', id]);
+        if (line && (line.position > 0 || line.offer)) queryClient.invalidateQueries({ queryKey: ['waitlist', id] });
+      };
       ws.onclose = () => {
+        clearTimeout(catchUpTimer);
         if (stopped) return;
         retryTimer = setTimeout(connect, Math.min(30_000, 1000 * 2 ** attempt++));
       };
     };
 
     connect();
+    // In case a push was lost. Not the query's refetchInterval: every update restarts that timer,
+    // so on a busy event it would never fire.
+    const safetyTimer = setInterval(() => {
+      if (!document.hidden) queryClient.invalidateQueries({ queryKey: ['seats', id] });
+    }, 30_000);
     return () => {
       stopped = true;
       clearTimeout(retryTimer);
+      clearTimeout(catchUpTimer);
+      clearInterval(safetyTimer);
       ws.close();
     };
   }, [id, mayShop, queryClient]);
@@ -232,7 +253,8 @@ export function EventDetailPage() {
     ((sections[section] ??= {})[row] ??= []).push(seat);
   }
 
-  const noneAvailable = seats.length > 0 && !seats.some((seat) => seat.status === 'available');
+  const seatsLeft = seatsData ? seats.filter((seat) => seat.status === 'available').length : event.available_seats;
+  const noneAvailable = seats.length > 0 && seatsLeft === 0;
   const someHeld = seats.some((seat) => seat.status === 'reserved'); // these can still come back
   const waiting = !!waitlist && waitlist.position > 0;
   const offer = waitlist?.offer;
@@ -259,7 +281,7 @@ export function EventDetailPage() {
           )}
           <div>
             <dt>Seats left</dt>
-            <dd>{event.available_seats} of {event.total_seats}</dd>
+            <dd>{seatsLeft} of {event.total_seats}</dd>
           </div>
           <div>
             <dt>Price</dt>

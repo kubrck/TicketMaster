@@ -104,8 +104,8 @@ func main() {
 			bookingService.SetEventPublisher(services.NewKafkaEventPublisher(producer))
 			defer producer.Close()
 		}
-		go services.NewBookingWorker(bookingService, seatRepo, q, hub, cfg).StartBookingWorker(ctx)
-		go services.NewPurchaseWorker(bookingService, q, hub).StartPurchaseWorker(ctx)
+		go services.NewBookingWorker(bookingService, q).StartBookingWorker(ctx)
+		go services.NewPurchaseWorker(bookingService, q).StartPurchaseWorker(ctx)
 		go services.NewQueueMonitor(q, cfg, "booking-workers", "purchase-workers").Run(ctx)
 
 		consumer := kafka.NewBookingEventConsumer(cfg, "booking-event-consumers")

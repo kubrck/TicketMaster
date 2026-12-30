@@ -5,34 +5,22 @@ import (
 	"errors"
 	"log"
 
-	"event-ticketing-system/internal/config"
 	"event-ticketing-system/internal/models"
 	"event-ticketing-system/internal/queue"
-	"event-ticketing-system/internal/repository"
-	"event-ticketing-system/internal/websocket"
 )
 
 type BookingWorker struct {
 	bookingService *BookingService
-	seatRepo       *repository.SeatRepository
 	queue          *queue.Queue
-	hub            *websocket.Hub
-	config         *config.Config
 }
 
 func NewBookingWorker(
 	bookingService *BookingService,
-	seatRepo *repository.SeatRepository,
 	q *queue.Queue,
-	hub *websocket.Hub,
-	cfg *config.Config,
 ) *BookingWorker {
 	return &BookingWorker{
 		bookingService: bookingService,
-		seatRepo:       seatRepo,
 		queue:          q,
-		hub:            hub,
-		config:         cfg,
 	}
 }
 
@@ -71,13 +59,6 @@ func (w *BookingWorker) processBookingJob(ctx context.Context, job *queue.Bookin
 
 	_ = w.queue.CompleteJob(ctx, job.ID, job.UserID, booking.ID)
 
-	if w.hub != nil {
-		seat, err := w.seatRepo.FindByEventAndSeatNumber(job.EventID, job.SeatNumber)
-		if err == nil && seat != nil {
-			w.hub.BroadcastSeatUpdate(job.EventID, seat.ID, "reserved")
-		}
-	}
-
 	log.Printf("Successfully processed booking job %s for user %s, booking %s", job.ID, job.UserID, booking.ID)
 	return nil
 }
@@ -85,18 +66,15 @@ func (w *BookingWorker) processBookingJob(ctx context.Context, job *queue.Bookin
 type PurchaseWorker struct {
 	bookingService *BookingService
 	queue          *queue.Queue
-	hub            *websocket.Hub
 }
 
 func NewPurchaseWorker(
 	bookingService *BookingService,
 	q *queue.Queue,
-	hub *websocket.Hub,
 ) *PurchaseWorker {
 	return &PurchaseWorker{
 		bookingService: bookingService,
 		queue:          q,
-		hub:            hub,
 	}
 }
 
@@ -126,10 +104,6 @@ func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.Purc
 	}
 
 	_ = w.queue.CompleteJob(ctx, job.ID, job.UserID, booking.ID)
-
-	if w.hub != nil {
-		w.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, "sold")
-	}
 
 	log.Printf("Successfully processed purchase job %s for booking %s", job.ID, job.BookingID)
 	return nil

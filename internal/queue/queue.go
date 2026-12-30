@@ -177,6 +177,7 @@ func newKafkaWriter(kc config.KafkaConfig, topic string) *kafkago.Writer {
 		RequiredAcks:           kafkago.RequireOne,
 		AllowAutoTopicCreation: true,
 		Balancer:               &kafkago.Hash{},
+		BatchTimeout:           10 * time.Millisecond, // the default holds every message back for a second
 	}
 }
 

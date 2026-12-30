@@ -107,7 +107,7 @@ The system uses PostgreSQL's `SELECT FOR UPDATE` with `NOWAIT` to prevent double
 
 **Idempotency for Payments**: Middleware prevents duplicate charges when network requests fail. Uses idempotency keys stored in Redis with 24-hour TTL.
 
-**Real-Time Seat Availability**: WebSocket server broadcasts seat status changes to all connected clients, eliminating the need for polling.
+**Real-Time Seat Availability**: Clients load the seat map once (cached in Redis for a second), then a WebSocket pushes each seat that changes and only that seat is updated. The map is loaded again after a reconnect and every 30 seconds, in case a message was missed.
 
 **Database Read Replicas**: Set `DB_READ_URL` to send read queries (event pages, seat maps, my bookings) to a replica; writes always use the primary. Right after a user's own seat change, their seat reads go to the primary (read-your-writes). Without `DB_READ_URL`, everything uses the primary.
 

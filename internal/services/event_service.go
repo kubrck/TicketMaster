@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"event-ticketing-system/internal/config"
+	"event-ticketing-system/internal/database"
 	"event-ticketing-system/internal/models"
 	"event-ticketing-system/internal/repository"
 
@@ -19,6 +20,11 @@ import (
 const (
 	eventCacheKeyPrefix = "event:"
 	eventCacheTTL       = time.Hour
+
+	// A crowd watching one event shares each load of its seat map. Nothing clears this copy when
+	// a seat changes: it simply runs out, and clients get each change over the WebSocket anyway.
+	seatMapCacheKeyPrefix = "seatmap:"
+	seatMapCacheTTL       = time.Second
 )
 
 // Sentinel errors for event service operations.
@@ -159,29 +165,21 @@ type SeatsResponse struct {
 // GetEventSeats returns all seats for an event with optional status filter.
 // The summary always reflects totals across all seats regardless of filter.
 func (s *EventService) GetEventSeats(ctx context.Context, eventID uuid.UUID, statusFilter string) (*SeatsResponse, error) {
-	_, err := s.eventRepo.FindByID(eventID)
+	allSeats, err := s.loadSeatMap(ctx, eventID)
 	if err != nil {
-		if errors.Is(err, repository.ErrEventNotFound) {
-			return nil, ErrEventNotFound
-		}
-		return nil, fmt.Errorf("find event: %w", err)
-	}
-
-	allSeats, err := s.seatRepo.FindByEventID(ctx, eventID, "")
-	if err != nil {
-		return nil, fmt.Errorf("find all seats: %w", err)
+		return nil, err
 	}
 
 	summary := s.calculateSeatsSummary(allSeats)
 
-	var seats []*models.Seat
+	seats := allSeats
 	if statusFilter != "" {
-		seats, err = s.seatRepo.FindByEventID(ctx, eventID, statusFilter)
-		if err != nil {
-			return nil, fmt.Errorf("find filtered seats: %w", err)
+		seats = make([]*models.Seat, 0) // [] in JSON, not null
+		for _, seat := range allSeats {
+			if string(seat.Status) == statusFilter {
+				seats = append(seats, seat)
+			}
 		}
-	} else {
-		seats = allSeats
 	}
 
 	return &SeatsResponse{
@@ -189,6 +187,40 @@ func (s *EventService) GetEventSeats(ctx context.Context, eventID uuid.UUID, sta
 		Summary: summary,
 		Seats:   seats,
 	}, nil
+}
+
+// loadSeatMap returns every seat of an event, from a copy at most seatMapCacheTTL old if there is one.
+// shortcut: requests arriving together just after the copy runs out each query the database, add
+// singleflight if that shows up as load.
+func (s *EventService) loadSeatMap(ctx context.Context, eventID uuid.UUID) ([]*models.Seat, error) {
+	useCache := s.redis != nil && !database.UsePrimaryForSeatReads(ctx)
+	key := seatMapCacheKeyPrefix + eventID.String()
+	if useCache {
+		if data, err := s.redis.Get(ctx, key).Bytes(); err == nil {
+			var seats []*models.Seat
+			if json.Unmarshal(data, &seats) == nil {
+				return seats, nil
+			}
+		}
+	}
+
+	if _, err := s.eventRepo.FindByID(eventID); err != nil {
+		if errors.Is(err, repository.ErrEventNotFound) {
+			return nil, ErrEventNotFound
+		}
+		return nil, fmt.Errorf("find event: %w", err)
+	}
+	seats, err := s.seatRepo.FindByEventID(ctx, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("find seats: %w", err)
+	}
+
+	if useCache {
+		if data, err := json.Marshal(seats); err == nil {
+			_ = s.redis.Set(ctx, key, data, seatMapCacheTTL).Err()
+		}
+	}
+	return seats, nil
 }
 
 // calculateSeatsSummary aggregates seat counts by status.

@@ -53,6 +53,7 @@ func NewProducer(cfg *config.Config) (*Producer, error) {
 		Async:                  cfg.Kafka.Async,
 		AllowAutoTopicCreation: true,
 		Balancer:               &kafkago.Hash{},
+		BatchTimeout:           10 * time.Millisecond, // the default holds every message back for a second
 	}
 
 	return &Producer{

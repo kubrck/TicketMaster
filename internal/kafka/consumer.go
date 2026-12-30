@@ -133,6 +133,9 @@ func (c *BookingEventConsumer) newReader() *kafkago.Reader {
 		MaxBytes:       1e6,
 		MaxWait:        bookingEventFetchTimeout,
 		CommitInterval: time.Second,
+		// Without a saved offset, start at the end: live seat maps show the status in each event,
+		// so replaying old ones would show seats as they were days ago.
+		StartOffset: kafkago.LastOffset,
 	})
 }
 

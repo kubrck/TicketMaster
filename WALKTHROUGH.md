@@ -198,26 +198,27 @@ token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 - **Seats are numbered 10 per row:** `R1-S1 … R1-S10, R2-S1, …`.
 
 ### 5.4 Live seat map (WebSocket)
-- **The event page opens a WebSocket and subscribes** to that event. Whenever an update arrives, it re-fetches the seat map. If the connection drops (for example, the server went to sleep), it **reconnects automatically**, waiting 1 s, 2 s, 4 s and so on up to 30 s, and catches up on missed changes:
+- **One full load, then only the changes.** The page loads the seat map once, opens a WebSocket and subscribes to the event. Each message names one seat and its new status, and only that seat is updated. (Until Dec 31 every message made every viewer load the whole map again, so 1000 viewers meant 1000 loads per booking.)
 ```ts
-const connect = () => {
-  ws = new WebSocket(WS_URL);
-  ws.onopen = () => {
-    ws.send(JSON.stringify({ type: 'subscribe', event_id: id }));
-    if (attempt > 0) refresh();          // catch up after a reconnect
-    attempt = 0;
-  };
-  ws.onmessage = refresh;                // a seat changed → re-fetch the map
-  ws.onclose = () => { if (!stopped) retryTimer = setTimeout(connect, Math.min(30_000, 1000 * 2 ** attempt++)); };
+ws.onmessage = ({ data }) => {
+  const message = JSON.parse(data);
+  if (message.type !== 'seat_update') return;
+  seatChanges.current.set(message.data.seat_id, { status: message.data.status, at: Date.now() });
+  queryClient.setQueryData(['seats', id], (map) => map && applySeatChanges(map, seatChanges.current));
 };
 ```
+- **Full loads come from Redis,** which keeps each event's map for 1 second (`seatmap:<event>`), then from the replica. The copy isn't cleared when a seat changes; it just runs out.
+- **A loaded map can be older than a message already received,** so the changes of the last 5 seconds are applied on top of every load ([`seatMap.ts`](frontend/src/services/seatMap.ts)).
+- **Missed messages are repaired** by loading the map again 2 s after each (re)connect and every 30 s. The 30 s timer is separate from TanStack Query's `refetchInterval`, which restarts on every update and so would never fire on a busy event.
+- **If the connection drops** (for example, the server went to sleep), it reconnects by itself after 1 s, 2 s, 4 s and so on up to 30 s.
 - **On the server, every booking change** (reserve, purchase, cancel, expire) calls `publishEvent`. With Kafka on (the demo), `KafkaEventPublisher` writes it to `booking-events`, and the booking-event consumer clears the cache and broadcasts it. With Kafka off, `HubEventPublisher` broadcasts directly:
 ```go
 status, _ := seatStatusForBookingEvent(eventType) // reserved→"reserved", purchased→"sold", cancelled/expired→"available"
 p.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, status)
 ```
 - **The hub sends to local subscribers** and publishes to the Redis channel `websocket:seat_updates`, so other instances forward it to their clients.
-- **Measured live: 126 ms** from reservation to update (measured before Kafka was turned on). The page also re-fetches every 30 s as a fallback.
+- **Kafka is the only sender when it is on,** and events are keyed by event ID, so changes to one event arrive in order. The booking workers used to broadcast as well, about a second away from the Kafka copy.
+- **Measured live: 126 ms** from reservation to update (before Kafka was turned on). Locally with Kafka: about 60 ms, down from about 1.07 s, once the Kafka writers stopped waiting a full second to fill a batch (`BatchTimeout`).
 - **`/api/v1/ws` is public,** because browsers can't send auth headers on WebSockets, and seat status is already public through `/events/:id/seats`.
 
 ### 5.5 Reserving a seat: `POST /api/v1/bookings/reserve`
@@ -487,6 +488,7 @@ Delete a user  → their bookings
 | Key | Purpose | Lifetime |
 |---|---|---|
 | `event:<id>` | Event cache | 1 h; cleared on any booking change |
+| `seatmap:<id>` | Seat map shared by everyone watching the event | 1 s |
 | `ratelimit:simple:<ip>` | 1000 requests/min per IP | 1 min |
 | `ratelimit:auth:<ip>`, `ratelimit:ws:<ip>` | 20 logins/sign-ups, 30 WebSocket connects per IP per min | 1 min |
 | admission counters (per event, per user) | Reservation admission control | 60 s |
@@ -566,6 +568,8 @@ Delete a user  → their bookings
 | `waitlist_test.go` | **The line is respected**: 10 seats released at once with 15 people waiting, 10 joining late and 10 trying to grab the seats directly; the first 10 get exactly one each. Also: joining as the last hold ends, and **two events offering seats to the same people without a deadlock** | below |
 | `waiting_room_test.go` | **Never more inside than allowed**: 200 people arrive at once at a room for 10, and everyone gets a turn. Also: strict order, each way a place frees up, and everyone let in when Redis is down | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/services -run WaitingRoom` |
 | `booking_atomicity_test.go` | **Bulk reserve is all-or-nothing** (no rows and no live-map updates after a failure), **a delete waits for a purchase in progress** and is then refused, the database refuses a second active booking per seat, and a paid booking whose seat is gone is refunded once (fake store and gateway, no database needed) | below |
+| `TestSeatMapCache` | The seat map is answered from the copy, the copy lasts at most a second, and a read-your-writes request skips it | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/services -run SeatMapCache` |
+| `seatMap.test.ts` | A change just heard wins over an older seat map; after a few seconds the server's answer wins again | `cd frontend && npm test` |
 | `TestIdempotencyKey` | Replay, 422 for a reused key with another body, retry allowed after a 4xx, blocked after a 5xx | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/middleware` |
 | Payments tests | A fake Razorpay server: paid and unpaid orders, an authorized payment captured once, bad keys, refunds made once and skipped when already refunded; the webhook refuses missing, wrong or tampered signatures; `TestCompletePaidPurchase` (real Postgres) covers paying after the hold ran out, with the seat still free or taken | `go test ./internal/...` |
 | Google sign-in tests | `TestGoogleVerifier`: a valid token passes; wrong audience, wrong issuer, expired, unknown key, forged signature and garbage are refused. `TestGoogleLogin` (real Postgres): create, sign in again after an email change, unverified email refused, link to a password account (password still works), a second Google account refused | `go test ./internal/services -run Google` |
