@@ -51,6 +51,19 @@ func (m *AuthMiddleware) RequireAuth() gin.HandlerFunc {
 	}
 }
 
+// OptionalAuth notes who is asking on a public route. It never refuses: without a usable token the
+// request goes on as an anonymous one.
+func (m *AuthMiddleware) OptionalAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok {
+			if claims, err := jwt.ValidateToken(token, m.config.JWT.Secret); err == nil {
+				c.Set("user_id", claims.UserID)
+			}
+		}
+		c.Next()
+	}
+}
+
 func (m *AuthMiddleware) RequireAdmin() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		role, exists := c.Get("user_role")

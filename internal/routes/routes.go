@@ -127,7 +127,8 @@ func SetupRoutes(
 
 		api.GET("/events", rateLimiter.SimpleRateLimit(), eventHandler.ListEvents)
 		api.GET("/events/:id", rateLimiter.SimpleRateLimit(), eventHandler.GetEvent)
-		api.GET("/events/:id/seats", rateLimiter.SimpleRateLimit(), eventHandler.GetEventSeats)
+		// Public, but a buyer who just changed a seat is sent to the primary, so it has to know who is asking.
+		api.GET("/events/:id/seats", rateLimiter.SimpleRateLimit(), authMiddleware.OptionalAuth(), eventHandler.GetEventSeats)
 
 		// Called by Razorpay, not a user: authenticated by its signature instead of a token.
 		api.POST("/webhooks/razorpay", bookingHandler.RazorpayWebhook)

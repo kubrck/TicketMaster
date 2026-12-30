@@ -208,6 +208,7 @@ ws.onmessage = ({ data }) => {
 };
 ```
 - **Full loads come from Redis,** which keeps each event's map for 1 second (`seatmap:<event>`), then from the replica. The copy isn't cleared when a seat changes; it just runs out.
+- **You always see your own change** (read-your-own-writes). Holding, buying or cancelling leaves a 30 s marker in Redis for that user and event. The seat map route is public, but reads the login token if there is one (`OptionalAuth`); with a marker, that user's map comes from the primary and skips the shared copy. Until Dec 31 the route didn't read the token, so the marker was never used; `TestSeatMapShowsOwnChange` proves it now, with a replica that lags.
 - **A loaded map can be older than a message already received,** so the changes of the last 5 seconds are applied on top of every load ([`seatMap.ts`](frontend/src/services/seatMap.ts)).
 - **Missed messages are repaired** by loading the map again 2 s after each (re)connect and every 30 s. The 30 s timer is separate from TanStack Query's `refetchInterval`, which restarts on every update and so would never fire on a busy event.
 - **If the connection drops** (for example, the server went to sleep), it reconnects by itself after 1 s, 2 s, 4 s and so on up to 30 s.
@@ -569,6 +570,7 @@ Delete a user  → their bookings
 | `waiting_room_test.go` | **Never more inside than allowed**: 200 people arrive at once at a room for 10, and everyone gets a turn. Also: strict order, each way a place frees up, and everyone let in when Redis is down | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/services -run WaitingRoom` |
 | `booking_atomicity_test.go` | **Bulk reserve is all-or-nothing** (no rows and no live-map updates after a failure), **a delete waits for a purchase in progress** and is then refused, the database refuses a second active booking per seat, and a paid booking whose seat is gone is refunded once (fake store and gateway, no database needed) | below |
 | `TestSeatMapCache` | The seat map is answered from the copy, the copy lasts at most a second, and a read-your-writes request skips it | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/services -run SeatMapCache` |
+| `TestSeatMapShowsOwnChange` | **With a lagging replica, a buyer sees their own hold at once**, through the real routes; visitors without a login, or with a bad token, still get the public map | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/routes` |
 | `seatMap.test.ts` | A change just heard wins over an older seat map; after a few seconds the server's answer wins again | `cd frontend && npm test` |
 | `TestIdempotencyKey` | Replay, 422 for a reused key with another body, retry allowed after a 4xx, blocked after a 5xx | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/middleware` |
 | Payments tests | A fake Razorpay server: paid and unpaid orders, an authorized payment captured once, bad keys, refunds made once and skipped when already refunded; the webhook refuses missing, wrong or tampered signatures; `TestCompletePaidPurchase` (real Postgres) covers paying after the hold ran out, with the seat still free or taken | `go test ./internal/...` |
