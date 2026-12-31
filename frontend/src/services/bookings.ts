@@ -5,7 +5,6 @@
 import api from './api';
 import type { 
   Booking, 
-  ReserveSeatRequest, 
   ReserveResponse, 
   JobStatus,
   PurchaseRequest,
@@ -13,23 +12,19 @@ import type {
   WaitlistStatus,
 } from '@/types';
 
-/**
- * Reserve a seat for an event
- * Returns a job ID for async processing
- */
-export async function reserveSeat(data: ReserveSeatRequest): Promise<ReserveResponse> {
-  const response = await api.post<ReserveResponse>('/bookings/reserve', data);
-  return response.data;
-}
-
 /** Most seats one account can hold or buy per event; the server enforces it (MaxTicketsPerUser). */
 export const MAX_TICKETS = 10;
 
 /**
- * Reserve several seats together: all of them or none. They are then paid as one.
+ * Reserve one or more seats together: all of them or none. They are then paid as one.
+ * With the Kafka queue on, the server answers 202 with a job, so this waits for the job before resolving.
  */
 export async function reserveSeats(eventId: string, seatNumbers: string[]): Promise<void> {
-  await api.post('/bookings/bulk-reserve', { event_id: eventId, seat_numbers: seatNumbers });
+  const { data } = await api.post<ReserveResponse>('/bookings/reserve', { event_id: eventId, seat_numbers: seatNumbers });
+  if ('job_id' in data) {
+    const job = await waitForJobCompletion(data.job_id);
+    if (job.status !== 'completed') throw new Error(job.error || 'Reservation failed');
+  }
 }
 
 /** Your place in line for a full event, and the seat held for you if one came back. */

@@ -128,14 +128,8 @@ export interface Booking {
   venue_name?: string;
 }
 
-// ReserveSeatRequest is what we send to reserve a seat
-export interface ReserveSeatRequest {
-  event_id: string;
-  seat_number: string;
-}
-
-// ReserveResponse: 202 { job_id } when the queue is on, else 201 with the Booking itself
-export type ReserveResponse = { job_id: string; message: string } | Booking;
+// ReserveResponse: 202 { job_id } when the queue is on, else 201 with a booking per seat
+export type ReserveResponse = { job_id: string; message: string } | { bookings: Booking[] };
 
 // A user's place on an event's waitlist (position 0 = not in line), and the seat offered to them
 export interface WaitlistStatus {

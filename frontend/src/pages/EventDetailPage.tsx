@@ -13,9 +13,7 @@ import {
   getWaitlistStatus,
   joinWaitlist,
   leaveWaitlist,
-  reserveSeat,
   reserveSeats,
-  waitForJobCompletion,
 } from '@/services/bookings';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui';
@@ -159,21 +157,7 @@ export function EventDetailPage() {
   const reserveMutation = useMutation({
     mutationFn: async () => {
       if (selectedSeats.length === 0 || !id) throw new Error('No seat selected');
-      if (selectedSeats.length > 1) return reserveSeats(id, selectedSeats.map((seat) => seat.seat_number));
-
-      const response = await reserveSeat({
-        event_id: id,
-        seat_number: selectedSeats[0].seat_number,
-      });
-      
-      // Without a queue the backend books synchronously and returns the booking
-      if (!('job_id' in response)) return;
-
-      const jobResult = await waitForJobCompletion(response.job_id);
-
-      if (jobResult.status !== 'completed') {
-        throw new Error(jobResult.error || 'Reservation failed');
-      }
+      await reserveSeats(id, selectedSeats.map((seat) => seat.seat_number));
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['seats', id] });
