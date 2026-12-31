@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"event-ticketing-system/internal/config"
+	"event-ticketing-system/internal/models"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -51,12 +52,11 @@ var (
 )
 
 type BookingJob struct {
-	ID         uuid.UUID `json:"id"`
-	UserID     uuid.UUID `json:"user_id"`
-	EventID    uuid.UUID `json:"event_id"`
-	SeatNumber string    `json:"seat_number"`
-	Attempt    int       `json:"attempt"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID                         uuid.UUID `json:"id"`
+	UserID                     uuid.UUID `json:"user_id"`
+	models.ReserveSeatsRequest           // one job for all the seats: they are held together or not at all
+	Attempt                    int       `json:"attempt"`
+	CreatedAt                  time.Time `json:"created_at"`
 }
 
 type PurchaseJob struct {
@@ -624,7 +624,6 @@ func (q *Queue) setJobStatus(ctx context.Context, status *JobStatus) error {
 	return nil
 }
 
-
 func parseMessageID(messageID string) (int, int64, error) {
 	parts := strings.Split(messageID, ":")
 	if len(parts) != 2 {
@@ -665,4 +664,3 @@ func (q *Queue) readCounter(ctx context.Context, key string) int64 {
 	}
 	return v
 }
-

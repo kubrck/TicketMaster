@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 
-	"event-ticketing-system/internal/models"
 	"event-ticketing-system/internal/queue"
 )
 
@@ -41,12 +40,7 @@ func (w *BookingWorker) processBookingJob(ctx context.Context, job *queue.Bookin
 		return nil // redelivered after a crash; it already ran
 	}
 
-	req := &models.ReserveSeatRequest{
-		EventID:    job.EventID,
-		SeatNumber: job.SeatNumber,
-	}
-
-	booking, err := w.bookingService.ReserveSeat(ctx, job.UserID, req)
+	bookings, err := w.bookingService.ReserveSeats(ctx, job.UserID, job.EventID, job.Seats())
 	if err != nil {
 		// A definite "no" (seat taken, limit reached) fails the job now; retrying can't change
 		// the answer and would fill the dead-letter queue with normal outcomes. Returning nil
@@ -57,9 +51,10 @@ func (w *BookingWorker) processBookingJob(ctx context.Context, job *queue.Bookin
 		return w.queue.HandleBookingJobFailure(ctx, job, err.Error())
 	}
 
-	_ = w.queue.CompleteJob(ctx, job.ID, job.UserID, booking.ID)
+	// Any booking of the group stands for all of it: they are paid and cancelled together.
+	_ = w.queue.CompleteJob(ctx, job.ID, job.UserID, bookings[0].ID)
 
-	log.Printf("Successfully processed booking job %s for user %s, booking %s", job.ID, job.UserID, booking.ID)
+	log.Printf("Successfully processed booking job %s for user %s, %d seats, group %s", job.ID, job.UserID, len(bookings), bookings[0].GroupID)
 	return nil
 }
 
@@ -114,7 +109,7 @@ func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.Purc
 func IsPermanentBookingError(err error) bool {
 	for _, permanent := range []error{
 		ErrSeatNotAvailable, ErrNoAvailableSeats, ErrTicketLimit, ErrEventNotFound, ErrSeatNotFound,
-		ErrBookingNotFound, ErrUnauthorized, ErrNotReserved, ErrBookingExpired,
+		ErrNoSeatsRequested, ErrTooManySeats, ErrBookingNotFound, ErrUnauthorized, ErrNotReserved, ErrBookingExpired,
 		ErrPaymentIntentMissing, ErrPaymentNotCompleted, ErrPaidAfterExpiry,
 	} {
 		if errors.Is(err, permanent) {

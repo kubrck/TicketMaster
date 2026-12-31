@@ -67,7 +67,7 @@ func TestReserveSeatConcurrentBuyers(t *testing.T) {
 		go func(buyerID uuid.UUID) {
 			defer wg.Done()
 			<-start // release every buyer at the same instant
-			_, err := svc.ReserveSeat(context.Background(), buyerID, &models.ReserveSeatRequest{EventID: eventID, SeatNumber: "R1-S1"})
+			_, err := svc.ReserveSeats(context.Background(), buyerID, eventID, []string{"R1-S1"})
 			results <- err
 		}(buyerID)
 	}
@@ -150,7 +150,7 @@ func TestReserveSeatTicketLimit(t *testing.T) {
 		go func(seat string) {
 			defer wg.Done()
 			<-start
-			_, err := svc.ReserveSeat(context.Background(), buyerIDs[0], &models.ReserveSeatRequest{EventID: eventID, SeatNumber: seat})
+			_, err := svc.ReserveSeats(context.Background(), buyerIDs[0], eventID, []string{seat})
 			results <- err
 		}(seat)
 	}

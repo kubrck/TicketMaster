@@ -40,25 +40,25 @@ func NewBookingHandler(bookingService *services.BookingService, q *queue.Queue, 
 	}
 }
 
-// ReserveSeat godoc
-// @Summary      Reserve a seat
-// @Description  Reserves a seat for the authenticated user. Returns immediately with job ID if async processing is enabled.
+// ReserveSeats godoc
+// @Summary      Reserve one or more seats
+// @Description  Reserves every requested seat, or none of them. They share a group_id and are paid, cancelled and expired together. Returns immediately with a job ID if async processing is enabled.
 // @Tags         bookings
 // @Accept       json
 // @Produce      json
 // @Security     BearerAuth
-// @Param        request body models.ReserveSeatRequest true "Seat reservation details"
-// @Success      201 {object} models.Booking "Seat reserved successfully"
+// @Param        request body models.ReserveSeatsRequest true "The event and 1 to 10 seat numbers"
+// @Success      201 {object} map[string][]models.Booking "Seats reserved successfully"
 // @Success      202 {object} map[string]interface{} "Request accepted for async processing"
 // @Failure      400 {object} map[string]string "Invalid request"
 // @Failure      401 {object} map[string]string "Unauthorized"
 // @Failure      404 {object} map[string]string "Event or seat not found"
-// @Failure      409 {object} map[string]string "Seat not available, or ticket limit reached"
+// @Failure      409 {object} map[string]string "A seat is not available, or ticket limit reached"
 // @Failure      429 {object} map[string]string "Too many requests (rate limited)"
 // @Failure      500 {object} map[string]string "Internal server error"
 // @Router       /bookings/reserve [post]
-func (h *BookingHandler) ReserveSeat(c *gin.Context) {
-	var req models.ReserveSeatRequest
+func (h *BookingHandler) ReserveSeats(c *gin.Context) {
+	var req models.ReserveSeatsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -71,11 +71,7 @@ func (h *BookingHandler) ReserveSeat(c *gin.Context) {
 	}
 
 	if h.queue != nil {
-		job := &queue.BookingJob{
-			UserID:     userID,
-			EventID:    req.EventID,
-			SeatNumber: req.SeatNumber,
-		}
+		job := &queue.BookingJob{UserID: userID, ReserveSeatsRequest: req}
 
 		if err := h.enqueue(c, func(ctx context.Context) error { return h.queue.EnqueueBookingJob(ctx, job) }); err == nil {
 			c.JSON(http.StatusAccepted, gin.H{
@@ -86,13 +82,13 @@ func (h *BookingHandler) ReserveSeat(c *gin.Context) {
 		}
 	}
 
-	booking, err := h.bookingService.ReserveSeat(c.Request.Context(), userID, &req)
+	bookings, err := h.bookingService.ReserveSeats(c.Request.Context(), userID, req.EventID, req.Seats())
 	if err != nil {
 		writeBookingError(c, err, "reservation failed")
 		return
 	}
 
-	c.JSON(http.StatusCreated, booking)
+	c.JSON(http.StatusCreated, gin.H{"bookings": bookings})
 }
 
 // enqueue hands a job to Kafka, but gives up quickly so the caller can process it synchronously:
@@ -336,48 +332,6 @@ func validRazorpaySignature(body []byte, signature, secret string) bool {
 	mac.Write(body)
 	expected := hex.EncodeToString(mac.Sum(nil))
 	return signature != "" && hmac.Equal([]byte(expected), []byte(signature))
-}
-
-// BulkReserve godoc
-// @Summary      Reserve multiple seats
-// @Description  Reserves every requested seat in one transaction, or none of them. The bookings share a group_id and are paid, cancelled and expired together.
-// @Tags         bookings
-// @Accept       json
-// @Produce      json
-// @Security     BearerAuth
-// @Param        request body models.BulkReserveRequest true "Bulk reservation details (max 10 seats)"
-// @Success      201 {object} map[string]interface{} "Bulk reservation completed"
-// @Failure      400 {object} map[string]string "Invalid request or too many seats"
-// @Failure      401 {object} map[string]string "Unauthorized"
-// @Failure      404 {object} map[string]string "Event or seat not found"
-// @Failure      409 {object} map[string]string "A seat is not available, or ticket limit reached"
-// @Failure      429 {object} map[string]string "Too many requests (rate limited)"
-// @Failure      500 {object} map[string]string "Internal server error"
-// @Router       /bookings/bulk-reserve [post]
-func (h *BookingHandler) BulkReserve(c *gin.Context) {
-	var req models.BulkReserveRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	userID, err := middleware.GetUserID(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
-		return
-	}
-
-	bookings, err := h.bookingService.BulkReserve(c.Request.Context(), userID, &req)
-	if err != nil {
-		writeBookingError(c, err, "bulk reservation failed")
-		return
-	}
-
-	c.JSON(http.StatusCreated, gin.H{
-		"message":  "bulk reservation completed",
-		"count":    len(bookings),
-		"bookings": bookings,
-	})
 }
 
 // GetMyBookings godoc

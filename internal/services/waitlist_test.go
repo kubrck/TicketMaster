@@ -46,7 +46,7 @@ func TestWaitlistOrder(t *testing.T) {
 	if _, err := waitlist.Join(users[1], uuid.New()); !errors.Is(err, ErrEventNotFound) {
 		t.Fatalf("join unknown event: %v", err)
 	}
-	both, err := svc.BulkReserve(ctx, users[0], &models.BulkReserveRequest{EventID: eventID, SeatNumbers: []string{"R1-S1", "R1-S2"}})
+	both, err := svc.ReserveSeats(ctx, users[0], eventID, []string{"R1-S1", "R1-S2"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,10 +116,10 @@ func TestWaitlistRace(t *testing.T) {
 	svc := NewBookingService(repository.NewBookingRepository(), cfg, nil, &fakeGateway{status: PaymentPending})
 	waitlist := NewWaitlistService(repository.NewWaitlistRepository())
 
-	held := make([]*models.Booking, seats)
+	held := make([][]*models.Booking, seats)
 	for i := range held {
 		var err error
-		if held[i], err = svc.ReserveSeat(ctx, holders[i], &models.ReserveSeatRequest{EventID: eventID, SeatNumber: fmt.Sprintf("R1-S%d", i+1)}); err != nil {
+		if held[i], err = svc.ReserveSeats(ctx, holders[i], eventID, []string{fmt.Sprintf("R1-S%d", i+1)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -132,7 +132,7 @@ func TestWaitlistRace(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range held {
 		wg.Go(func() {
-			if err := svc.CancelBooking(ctx, holders[i], held[i].ID); err != nil {
+			if err := svc.CancelBooking(ctx, holders[i], held[i][0].ID); err != nil {
 				t.Errorf("cancel: %v", err)
 			}
 		})
@@ -142,7 +142,7 @@ func TestWaitlistRace(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
-			if _, err := svc.ReserveSeat(ctx, latecomers[i], &models.ReserveSeatRequest{EventID: eventID, SeatNumber: fmt.Sprintf("R1-S%d", i+1)}); err == nil {
+			if _, err := svc.ReserveSeats(ctx, latecomers[i], eventID, []string{fmt.Sprintf("R1-S%d", i+1)}); err == nil {
 				t.Errorf("a latecomer took a seat past the line")
 			}
 		})
@@ -170,7 +170,7 @@ func TestWaitlistJoinDuringRelease(t *testing.T) {
 	waitlist := NewWaitlistService(repository.NewWaitlistRepository())
 	for range 20 {
 		users, eventID := seedRaceEvent(t, database.DB, 2)
-		held, err := svc.BulkReserve(ctx, users[0], &models.BulkReserveRequest{EventID: eventID, SeatNumbers: []string{"R1-S1", "R1-S2"}})
+		held, err := svc.ReserveSeats(ctx, users[0], eventID, []string{"R1-S1", "R1-S2"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -211,7 +211,7 @@ func TestWaitlistAcrossEvents(t *testing.T) {
 		start := make(chan struct{})
 		for e, eventID := range []uuid.UUID{eventA, eventB} {
 			addSeats(t, eventID, seats)
-			held, err := svc.BulkReserve(ctx, users[e], &models.BulkReserveRequest{EventID: eventID, SeatNumbers: numbers})
+			held, err := svc.ReserveSeats(ctx, users[e], eventID, numbers)
 			if err != nil {
 				t.Fatal(err)
 			}

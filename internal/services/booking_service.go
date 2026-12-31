@@ -19,7 +19,7 @@ import (
 
 // Configuration constants.
 const (
-	maxBulkSeats                = repository.MaxTicketsPerUser
+	maxSeatsPerRequest          = repository.MaxTicketsPerUser
 	purchaseProcessingExtension = 2 * time.Minute
 	paymentEntryExtension       = 5 * time.Minute // time to type card details
 )
@@ -41,7 +41,7 @@ var (
 	ErrUnauthorized       = errors.New("unauthorized")
 	ErrOnlyReservedCancel = errors.New("only reserved bookings can be cancelled")
 	ErrNoSeatsRequested   = errors.New("no seats requested")
-	ErrTooManySeats       = fmt.Errorf("maximum %d seats per bulk request", maxBulkSeats)
+	ErrTooManySeats       = fmt.Errorf("maximum %d seats per request", maxSeatsPerRequest)
 )
 
 // CacheInvalidator is a callback function type for invalidating event cache.
@@ -121,29 +121,16 @@ func (s *BookingService) invalidateCache(ctx context.Context, eventID uuid.UUID)
 	}
 }
 
-// ReserveSeat reserves a specific seat for a user with a time-limited hold.
-func (s *BookingService) ReserveSeat(ctx context.Context, userID uuid.UUID, req *models.ReserveSeatRequest) (*models.Booking, error) {
-	bookings, err := s.reserve(ctx, userID, req.EventID, []string{req.SeatNumber})
-	if err != nil {
-		return nil, err
-	}
-	return bookings[0], nil
-}
-
-// BulkReserve reserves every requested seat or, if any can't be held, none of them.
-func (s *BookingService) BulkReserve(ctx context.Context, userID uuid.UUID, req *models.BulkReserveRequest) ([]*models.Booking, error) {
-	if len(req.SeatNumbers) == 0 {
+// ReserveSeats holds every requested seat or, if any can't be held, none of them. Everything
+// after the transaction runs only once it is committed, so live seat maps never show a hold
+// that was rolled back.
+func (s *BookingService) ReserveSeats(ctx context.Context, userID, eventID uuid.UUID, seatNumbers []string) ([]*models.Booking, error) {
+	if len(seatNumbers) == 0 {
 		return nil, ErrNoSeatsRequested
 	}
-	if len(req.SeatNumbers) > maxBulkSeats {
+	if len(seatNumbers) > maxSeatsPerRequest {
 		return nil, ErrTooManySeats
 	}
-	return s.reserve(ctx, userID, req.EventID, req.SeatNumbers)
-}
-
-// reserve holds the seats in one transaction. Everything after it runs only once they are
-// committed, so live seat maps never show a hold that was rolled back.
-func (s *BookingService) reserve(ctx context.Context, userID, eventID uuid.UUID, seatNumbers []string) ([]*models.Booking, error) {
 	bookings, err := s.bookingRepo.CreateReservations(userID, eventID, seatNumbers, s.newHoldExpiry())
 	if err != nil {
 		return nil, err // shown to the user as is

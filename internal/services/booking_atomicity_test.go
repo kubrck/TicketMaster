@@ -32,23 +32,23 @@ func atomicityConfig(t *testing.T) *config.Config {
 	return cfg
 }
 
-// TestBulkReserveAllOrNothing: one unavailable seat must leave no trace of the others, neither
+// TestReserveAllOrNothing: one unavailable seat must leave no trace of the others, neither
 // in the database nor on live seat maps.
-// Run: TEST_DATABASE_URL=postgres://... go test ./internal/services -run 'Bulk|Delete|OneActive' -v
-func TestBulkReserveAllOrNothing(t *testing.T) {
+// Run: TEST_DATABASE_URL=postgres://... go test ./internal/services -run 'AllOrNothing|Delete|OneActive' -v
+func TestReserveAllOrNothing(t *testing.T) {
 	cfg := atomicityConfig(t)
 	ctx := context.Background()
 	buyers, eventID := seedRaceEvent(t, database.DB, 2)
 	svc := NewBookingService(repository.NewBookingRepository(), cfg, nil, NewPaymentService(cfg))
 
-	taken, err := svc.ReserveSeat(ctx, buyers[1], &models.ReserveSeatRequest{EventID: eventID, SeatNumber: "R1-S2"})
+	taken, err := svc.ReserveSeats(ctx, buyers[1], eventID, []string{"R1-S2"})
 	if err != nil {
 		t.Fatalf("other buyer: %v", err)
 	}
 	pub := &recordingPublisher{}
 	svc.SetEventPublisher(pub)
 	bulk := func(seats ...string) ([]*models.Booking, error) {
-		return svc.BulkReserve(ctx, buyers[0], &models.BulkReserveRequest{EventID: eventID, SeatNumbers: seats})
+		return svc.ReserveSeats(ctx, buyers[0], eventID, seats)
 	}
 
 	for seat, want := range map[string]error{"R1-S2": ErrSeatNotAvailable, "R9-S9": ErrSeatNotFound, "R1-S1": ErrSeatNotAvailable} {
@@ -64,7 +64,7 @@ func TestBulkReserveAllOrNothing(t *testing.T) {
 		t.Fatalf("after failures: bookings=%d R1-S1=%s events=%v, want 0, available, none", rows, status, pub.events)
 	}
 
-	if err := svc.CancelBooking(ctx, buyers[1], taken.ID); err != nil {
+	if err := svc.CancelBooking(ctx, buyers[1], taken[0].ID); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	pub.events = nil
@@ -138,7 +138,7 @@ func TestGroupBoughtTogether(t *testing.T) {
 	svc := NewBookingService(repo, cfg, nil, gateway)
 	reserveBoth := func() []*models.Booking {
 		t.Helper()
-		group, err := svc.BulkReserve(ctx, buyers[0], &models.BulkReserveRequest{EventID: eventID, SeatNumbers: []string{"R1-S1", "R1-S2"}})
+		group, err := svc.ReserveSeats(ctx, buyers[0], eventID, []string{"R1-S1", "R1-S2"})
 		if err != nil {
 			t.Fatalf("reserve both: %v", err)
 		}

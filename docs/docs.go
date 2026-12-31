@@ -585,100 +585,6 @@ const docTemplate = `{
                 }
             }
         },
-        "/bookings/bulk-reserve": {
-            "post": {
-                "security": [
-                    {
-                        "BearerAuth": []
-                    }
-                ],
-                "description": "Reserves every requested seat in one transaction, or none of them. The bookings share a group_id and are paid, cancelled and expired together.",
-                "consumes": [
-                    "application/json"
-                ],
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "bookings"
-                ],
-                "summary": "Reserve multiple seats",
-                "parameters": [
-                    {
-                        "description": "Bulk reservation details (max 10 seats)",
-                        "name": "request",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/models.BulkReserveRequest"
-                        }
-                    }
-                ],
-                "responses": {
-                    "201": {
-                        "description": "Bulk reservation completed",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": true
-                        }
-                    },
-                    "400": {
-                        "description": "Invalid request or too many seats",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    },
-                    "401": {
-                        "description": "Unauthorized",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    },
-                    "404": {
-                        "description": "Event or seat not found",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    },
-                    "409": {
-                        "description": "A seat is not available, or ticket limit reached",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    },
-                    "429": {
-                        "description": "Too many requests (rate limited)",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    },
-                    "500": {
-                        "description": "Internal server error",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    }
-                }
-            }
-        },
         "/bookings/job/{job_id}": {
             "get": {
                 "security": [
@@ -933,7 +839,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Reserves a seat for the authenticated user. Returns immediately with job ID if async processing is enabled.",
+                "description": "Reserves every requested seat, or none of them. They share a group_id and are paid, cancelled and expired together. Returns immediately with a job ID if async processing is enabled.",
                 "consumes": [
                     "application/json"
                 ],
@@ -943,23 +849,29 @@ const docTemplate = `{
                 "tags": [
                     "bookings"
                 ],
-                "summary": "Reserve a seat",
+                "summary": "Reserve one or more seats",
                 "parameters": [
                     {
-                        "description": "Seat reservation details",
+                        "description": "The event and 1 to 10 seat numbers",
                         "name": "request",
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "$ref": "#/definitions/models.ReserveSeatRequest"
+                            "$ref": "#/definitions/models.ReserveSeatsRequest"
                         }
                     }
                 ],
                 "responses": {
                     "201": {
-                        "description": "Seat reserved successfully",
+                        "description": "Seats reserved successfully",
                         "schema": {
-                            "$ref": "#/definitions/models.Booking"
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "array",
+                                "items": {
+                                    "$ref": "#/definitions/models.Booking"
+                                }
+                            }
                         }
                     },
                     "202": {
@@ -997,7 +909,7 @@ const docTemplate = `{
                         }
                     },
                     "409": {
-                        "description": "Seat not available, or ticket limit reached",
+                        "description": "A seat is not available, or ticket limit reached",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -2422,27 +2334,6 @@ const docTemplate = `{
                 }
             }
         },
-        "models.BulkReserveRequest": {
-            "type": "object",
-            "required": [
-                "event_id",
-                "seat_numbers"
-            ],
-            "properties": {
-                "event_id": {
-                    "type": "string"
-                },
-                "seat_numbers": {
-                    "description": "= repository.MaxTicketsPerUser",
-                    "type": "array",
-                    "maxItems": 10,
-                    "minItems": 1,
-                    "items": {
-                        "type": "string"
-                    }
-                }
-            }
-        },
         "models.CreateEventRequest": {
             "type": "object",
             "required": [
@@ -2594,18 +2485,24 @@ const docTemplate = `{
                 }
             }
         },
-        "models.ReserveSeatRequest": {
+        "models.ReserveSeatsRequest": {
             "type": "object",
             "required": [
                 "event_id",
-                "seat_number"
+                "seat_numbers"
             ],
             "properties": {
                 "event_id": {
                     "type": "string"
                 },
-                "seat_number": {
-                    "type": "string"
+                "seat_numbers": {
+                    "description": "= repository.MaxTicketsPerUser",
+                    "type": "array",
+                    "maxItems": 10,
+                    "minItems": 1,
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },

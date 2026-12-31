@@ -144,7 +144,7 @@ return 1
 | Access | Routes |
 |---|---|
 | **Public** | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/google`, `GET /api/v1/events`, `GET /api/v1/events/:id`, `GET /api/v1/events/:id/seats`, `GET /api/v1/ws`, `/health`, `/metrics`, `/docs`; `POST /api/v1/webhooks/razorpay` (no login: authenticated by Razorpay's signature) |
-| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/bulk-reserve`, `POST /api/v1/bookings/:id/payment`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id`, `GET`, `POST` and `DELETE /api/v1/events/:id/waitlist`, `POST` and `DELETE /api/v1/events/:id/waiting-room` |
+| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/:id/payment`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id`, `GET`, `POST` and `DELETE /api/v1/events/:id/waitlist`, `POST` and `DELETE /api/v1/events/:id/waiting-room` |
 | **Admin** | `POST /api/v1/venues`, `GET /api/v1/venues`, `GET /api/v1/venues/:id`, `POST /api/v1/events`, **`DELETE /api/v1/events/:id`**, `PUT /api/v1/events/:id/waiting-room`, `GET /api/v1/admin/users`, `POST /api/v1/admin/users/:id/promote` and `/demote`, `GET /api/v1/admin/queue-metrics` |
 
 **Versioning:** every endpoint lives under **`/api/v1`**. The old unversioned `/api/...` paths still work as a **deprecated alias**: same handlers, same rate-limit budgets, and responses carry `Deprecation: true` and `Link: </api/v1>; rel="successor-version"`. A breaking change would go in `/api/v2` while `/api/v1` keeps serving existing clients; once traffic to the old version stops, it's removed.
@@ -222,8 +222,10 @@ p.hub.BroadcastSeatUpdate(booking.EventID, booking.SeatID, status)
 - **Measured live: 126 ms** from reservation to update (before Kafka was turned on). Locally with Kafka: about 60 ms, down from about 1.07 s, once the Kafka writers stopped waiting a full second to fill a batch (`BatchTimeout`).
 - **`/api/v1/ws` is public,** because browsers can't send auth headers on WebSockets, and seat status is already public through `/events/:id/seats`.
 
-### 5.5 Reserving a seat: `POST /api/v1/bookings/reserve`
-**Step 1, admission control** ([`rate_limiter.go`](internal/middleware/rate_limiter.go)). Redis counters per **event** (5000 per 60 s) and per **user** (10 per 60 s), shared with bulk-reserve. Over either limit, the request gets **429** *"This event is receiving high demand"*. This protects the database during a ticket drop. If Redis is down, in-memory counters are used instead.
+### 5.5 Reserving seats: `POST /api/v1/bookings/reserve`
+The body is the event and a list of 1 to 10 seats, so one seat is just a list of one: `{"event_id": "…", "seat_numbers": ["R1-S1", "R1-S2"]}`.
+
+**Step 1, admission control** ([`rate_limiter.go`](internal/middleware/rate_limiter.go)). Redis counters per **event** (5000 per 60 s) and per **user** (10 per 60 s). Over either limit, the request gets **429** *"This event is receiving high demand"*. This protects the database during a ticket drop. If Redis is down, in-memory counters are used instead.
 > These are **fixed-window counters** (Redis `INCR` with an expiry), not sliding windows.
 
 If the event has a waiting room (§5.10), the request also needs a pass here, or it gets **403**. Both checks run before anything reaches Kafka or Postgres.
@@ -239,13 +241,13 @@ SELECT pg_advisory_xact_lock(hashtextextended($user || $1, 0));   -- this buyer'
 SELECT count(*) FROM bookings WHERE user_id = $user AND event_id = $1
   AND status IN ('reserved', 'purchased');          -- 10 already → ErrTicketLimitReached → 409
 
--- c) lock THIS seat; NOWAIT = "if someone else holds it, fail now, don't wait"
+-- c) for each seat in the list: lock THIS seat; NOWAIT = "if someone else holds it, fail now, don't wait"
 SELECT ... FROM seats WHERE event_id = $1 AND seat_number = $2 FOR UPDATE NOWAIT;
 --    lock busy                 → ErrSeatAlreadyBooked → 409
 --    status != 'available'     → ErrSeatNotAvailable  → 409
 --    no such seat              → ErrSeatNotFound      → 404
 
--- d) hold it and create the booking
+-- d) hold it and create its booking
 UPDATE seats SET status = 'reserved', reserved_at = now(), reserved_until = now() + 10 min WHERE id = …;
 INSERT INTO bookings (…, status = 'reserved', total_amount = price, expires_at = now() + 10 min);
 COMMIT;      -- any error → ROLLBACK, so nothing is half-done
@@ -256,13 +258,13 @@ COMMIT;      -- any error → ROLLBACK, so nothing is half-done
 - mark "read your own writes" for this user (only matters with a read replica)
 - clear the event cache
 - publish, so every live seat map shows the seat as held
-- respond **201** with the booking
+- respond **201** with the bookings, one per seat
 
-**With Kafka on (the demo),** the handler doesn't run this itself: it answers **202** with a `job_id`, a worker runs the same steps, and the frontend polls the job (§8). If Kafka can't take the command within 3 s, the handler runs it synchronously and answers 201.
+**With Kafka on (the demo),** the handler doesn't run this itself: it puts the whole list in **one** job and answers **202** with a `job_id`, a worker runs the same steps, and the frontend polls the job (§8). If Kafka can't take the command within 3 s, the handler runs it synchronously and answers 201.
 
 **Why double-booking is impossible:** only one transaction can hold the seat's row lock; the status check happens while holding it; and the booking and seat change commit together or not at all. As a last line of defence, a partial unique index (`idx_bookings_one_active_per_seat`) makes Postgres itself refuse a second active booking for a seat. Bookings for **different seats** of the same event no longer block each other (§13.1).
 
-**Several seats at once: `POST /api/v1/bookings/bulk-reserve`.** Pick up to 10 seats on the map; the same transaction holds all of them or none. The bookings share a `group_id`, and from then on the group is one order: one Razorpay payment for the full amount, and purchase, cancel and expiry always apply to all of it. If a late payment arrives and even one seat is gone, none are given and the whole payment is refunded. One seat goes through `/reserve` (and Kafka); several go through this endpoint directly.
+**Several seats at once.** Pick up to 10 seats on the map; the same transaction holds all of them or none. The bookings share a `group_id`, and from then on the group is one order: one Razorpay payment for the full amount, and purchase, cancel and expiry always apply to all of it. If a late payment arrives and even one seat is gone, none are given and the whole payment is refunded. That is also why the list is one Kafka job: one job per seat could hold some and not others. Several seats used to have their own endpoint (§13.24).
 
 ### 5.6 My Tickets: `GET /api/v1/bookings/my-bookings`
 - **One SQL join** returns each booking with its event title, date, seat number and venue. It reads from the replica, and unlike seat reads it has no read-your-writes marker, so a change you just made can take a moment (replica lag) to show (§14).
@@ -349,7 +351,7 @@ otherwise answer with my position
 ```
 - **Never more than N inside:** Redis runs a script alone, so two people can't take the last place. Tested with 200 people arriving at once.
 - **Nobody is let in while away:** you are only ever let in by your own check-in, so a pass starts when you're there to use it, and someone who closed the page never gets one. The price: their place can stand empty for up to 90 seconds.
-- **The server enforces it:** `/reserve` and `/bulk-reserve` need a pass. The pass is a Redis entry for the logged-in user, not a token, so it can't be copied or shared. Paying needs no pass.
+- **The server enforces it:** `/reserve` needs a pass. The pass is a Redis entry for the logged-in user, not a token, so it can't be copied or shared. Paying needs no pass.
 - **Reserving ends the pass,** so the next person gets in without waiting out the 5 minutes. When a pass runs out unused, you go to the end of the line.
 - **The page shows the time left:** a countdown that stays visible over the seat map and turns red in the last minute. If people are waiting when it ends, the page puts you back in line and says why; if nobody is, you get a new pass and keep your selected seats. The countdown only displays the server's deadline, so changing it in the browser gains nothing.
 - **If Redis is down, everyone is let in.** The waiting room protects the servers and keeps the sale fair; Postgres is what prevents double-booking.
@@ -454,7 +456,7 @@ A held seat that isn't paid for within **10 minutes** is released by two mechani
 The demo runs it on Aiven's free Kafka. With `KAFKA_BROKERS` set:
 1. **`/reserve` and `/purchase` return 202 Accepted** with a `job_id` immediately.
 2. **The command is written to a Kafka topic** (`booking-commands` / `purchase-commands`).
-3. **A worker consumes it and runs the same service code** (`ReserveSeat` / `PurchaseBooking`). It writes the result to Redis as `job:status:<id>` (kept 24 h).
+3. **A worker consumes it and runs the same service code** (`ReserveSeats` / `PurchaseBooking`). It writes the result to Redis as `job:status:<id>` (kept 24 h).
    - **Permanent "no"s** (seat taken, ticket limit, expired booking) mark the job `failed` immediately.
    - **Temporary errors** (seat lock busy, database hiccup) are retried up to `QUEUE_MAX_RETRIES` times, then the job moves to a **dead-letter topic** (`*-dlq` by default; the demo points all three at one `dead-letters` topic).
    - **Messages are keyed by event ID,** so one event's bookings stay in order on one partition.
@@ -563,13 +565,13 @@ Delete a user  → their bookings
 
 | Test | What it proves | Run it |
 |---|---|---|
-| `scripts/smoke_test.sh` | **36 end-to-end checks (38 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **bulk reserve over the 10-ticket limit refused**, **a waiting room for one (the second person waits, can't reserve, then gets in)**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
+| `scripts/smoke_test.sh` | **40 end-to-end checks (42 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **more than 10 seats at once refused**, **two seats held together, or neither if one is taken**, **a waiting room for one (the second person waits, can't reserve, then gets in)**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
 | `TestReserveSeatConcurrentBuyers` | **50 goroutines race for one seat** against real Postgres. Checks exactly 1 winner, 49 clean rejections, 1 active booking, the right seats held and free, **1 seat left** (computed count), and exactly 1 live update. Passes under `-race`. | below |
 | `TestReserveSeatTicketLimit` | **One buyer fires 12 reservations at once**: exactly 10 succeed and 2 get the ticket-limit error. It caught a real bug in the first version (below). | below |
 | `TestDeleteEventProtectsSoldTickets` | An event with a sold ticket is refused without `force`, the purchase survives, the forced delete removes everything, and a second delete gets "not found" | below |
 | `waitlist_test.go` | **The line is respected**: 10 seats released at once with 15 people waiting, 10 joining late and 10 trying to grab the seats directly; the first 10 get exactly one each. Also: joining as the last hold ends, and **two events offering seats to the same people without a deadlock** | below |
 | `waiting_room_test.go` | **Never more inside than allowed**: 200 people arrive at once at a room for 10, and everyone gets a turn. Also: strict order, each way a place frees up, and everyone let in when Redis is down | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/services -run WaitingRoom` |
-| `booking_atomicity_test.go` | **Bulk reserve is all-or-nothing** (no rows and no live-map updates after a failure), **a delete waits for a purchase in progress** and is then refused, the database refuses a second active booking per seat, and a paid booking whose seat is gone is refunded once (fake store and gateway, no database needed) | below |
+| `booking_atomicity_test.go` | **Reserving several seats is all-or-nothing** (no rows and no live-map updates after a failure), **a delete waits for a purchase in progress** and is then refused, the database refuses a second active booking per seat, and a paid booking whose seat is gone is refunded once (fake store and gateway, no database needed) | below |
 | `TestSeatMapCache` | The seat map is answered from the copy, the copy lasts at most a second, and a read-your-writes request skips it | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/services -run SeatMapCache` |
 | `TestSeatMapShowsOwnChange` | **With a lagging replica, a buyer sees their own hold at once**, through the real routes; visitors without a login, or with a bad token, still get the public map | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/routes` |
 | `seatMap.test.ts` | A change just heard wins over an older seat map; after a few seconds the server's answer wins again | `cd frontend && npm test` |
@@ -722,6 +724,12 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 - **Fix:** the read pool's connections go to the replica or, if it can't be reached within 5 s, to the primary ([`read_fallback.go`](internal/database/read_fallback.go)). It is in one place, so no query had to change. Connections are replaced every 5 minutes, which is also how reads return to a replica that is back.
 - **Tested:** the replica was killed under a running server, and 30 requests sent at once right afterwards all succeeded.
 - **Limit:** a replica that freezes in the middle of a query still holds that query up, because queries have no time limit of their own.
+
+### 13.24 Two endpoints for one job
+- **Problem:** `/reserve` took one seat and `/bulk-reserve` took a list. They shared a transaction but behaved differently: one seat went through Kafka, several skipped it, and the replies had different shapes. A rush of people buying pairs would have hit the database directly.
+- **Fix:** `/reserve` takes a list, and the whole list is one Kafka job. `/bulk-reserve` is gone.
+- **Cost:** a booking for several seats now waits for a worker like any other, and the page asks for the result once a second, so it can take about a second longer.
+- **For the switch:** the old one-seat format still works, both in requests and in jobs already queued. A page opened before the update gets a 404 when it books several seats, until it is reloaded.
 
 ---
 

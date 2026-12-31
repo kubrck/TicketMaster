@@ -101,7 +101,7 @@ func TestSeatMapShowsOwnChange(t *testing.T) {
 	if got := seatStatus(token); got != "available" {
 		t.Fatalf("before the hold: %s", got)
 	}
-	if w := send("POST", "/bookings/reserve", token, `{"event_id":"`+event.String()+`","seat_number":"R1-S1"}`); w.Code != 201 {
+	if w := send("POST", "/bookings/reserve", token, `{"event_id":"`+event.String()+`","seat_numbers":["R1-S1"]}`); w.Code != 201 {
 		t.Fatalf("reserve: %d %s", w.Code, w.Body)
 	}
 	if got := seatStatus(token); got != "reserved" {

@@ -169,8 +169,7 @@ func SetupRoutes(
 			cfg.Booking.AdmissionWindow(),
 		)
 		requirePass := middleware.RequirePass(waitingRoom.MayReserve)
-		bookings.POST("/reserve", admission, requirePass, bookingHandler.ReserveSeat)
-		bookings.POST("/bulk-reserve", admission, requirePass, bookingHandler.BulkReserve)
+		bookings.POST("/reserve", admission, requirePass, bookingHandler.ReserveSeats)
 		bookings.POST("/purchase", idempotencyMiddleware.IdempotencyKey(), bookingHandler.PurchaseBooking)
 		bookings.GET("/my-bookings", bookingHandler.GetMyBookings)
 		bookings.GET("/job/:job_id", bookingHandler.GetJobStatus)

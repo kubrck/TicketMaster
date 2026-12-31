@@ -116,7 +116,7 @@ export default function () {
             `${BASE_URL}/api/bookings/reserve`,
             JSON.stringify({
                 event_id: selectedEvent.id,
-                seat_number: selectedSeat.seat_number,
+                seat_numbers: [selectedSeat.seat_number],
             }),
             { headers: authHeaders }
         );
@@ -126,7 +126,7 @@ export default function () {
         });
 
         if (res.status === 201) {
-            booking = res.json();
+            booking = res.json().bookings[0];
         }
     });
 

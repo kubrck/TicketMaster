@@ -32,7 +32,7 @@ settle() {
       esac
       sleep 1
     done; echo timeout
-  elif [[ $1 == 20[01] ]]; then jq -r '.id // .booking.id // .booking_id' "$3" > /tmp/smoke_booking; echo ok
+  elif [[ $1 == 20[01] ]]; then jq -r '.id // .bookings[0].id' "$3" > /tmp/smoke_booking; echo ok
   else echo "http $1"; fi
 }
 signup() { req -X POST "$BASE/api/v1/auth/register" -d "{\"email\":\"$1\",\"password\":\"$PASS\",\"full_name\":\"$2\"}" >/dev/null; jq -r .token /tmp/smoke_body; }
@@ -69,7 +69,7 @@ check "weak password refused" "$(req -X POST "$BASE/api/v1/auth/register" -d "{\
 for i in $(seq 1 10); do RACER[$i]=$(signup "$RUN-race$i@example.com" "Racer $i"); done
 for i in $(seq 1 10); do
   curl -s -o /tmp/smoke_race_$i -w '%{http_code}' -H "Authorization: Bearer ${RACER[$i]}" -H 'Content-Type: application/json' \
-    -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT\"}" > /tmp/smoke_race_code_$i &
+    -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[\"$SEAT\"]}" > /tmp/smoke_race_code_$i &
 done; wait
 echo "  INFO  booking mode: $(grep -qx 202 /tmp/smoke_race_code_* && echo 'async via Kafka (202)' || echo 'synchronous (201)')"
 wins=0; for i in $(seq 1 10); do
@@ -78,10 +78,10 @@ done
 check "concurrent reserve: exactly 1 winner of 10" "$wins" 1
 
 SEAT2=$(req "$BASE/api/v1/events/$EVENT/seats" >/dev/null; jq -r '[(.seats // .)[] | select(.status=="available")][0].seat_number' /tmp/smoke_body)
-code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT2\"}")
+code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[\"$SEAT2\"]}")
 check "user1 reserves $SEAT2" "$(settle "$code" "$T1" /tmp/smoke_body)" ok
 BOOKING=$(cat /tmp/smoke_booking)
-code=$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"$SEAT2\"}")
+code=$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[\"$SEAT2\"]}")
 check "user2 blocked from same seat" "$([ "$(settle "$code" "$T2" /tmp/smoke_body)" != ok ] && echo ok)" ok
 
 KEY="smoke-$RANDOM-$RANDOM"
@@ -109,7 +109,17 @@ check "booking is purchased" "$(jq -r '[.[] | select(.id=="'"$BOOKING"'")][0].st
 check "non-admin cannot create venue" "$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/venues" -d '{"name":"x","address":"x","capacity":1}')" 403
 code=$(req -H "Authorization: Bearer $T2" -H "Idempotency-Key: $KEY" -X POST "$BASE/api/v1/bookings/purchase" -d "{\"booking_id\":\"$BOOKING\"}")
 check "another user's same key is not replayed" "$([ "$code" != 200 ] && ! grep -q "$BOOKING" /tmp/smoke_body && echo ok)" ok
-check "bulk reserve over the 10-ticket limit refused" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/bulk-reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[$(seq -s, -f '"R2-S%g"' 1 11)]}")" 400
+check "more than 10 seats at once refused" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[$(seq -s, -f '"R2-S%g"' 1 11)]}")" 400
+
+# Several seats are held together or not at all; SEAT2 is already sold
+# (the shared seat map copy lives for 1 s; the buyer's own read skips it and any replica)
+held() { sleep 1.1; req -H "Authorization: Bearer $T2" "$BASE/api/v1/events/$EVENT/seats" >/dev/null; jq '[(.seats // .)[] | select(.seat_number=="R2-S1" or .seat_number=="R2-S2") | select(.status=="reserved")] | length' /tmp/smoke_body; }
+code=$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[\"R2-S1\",\"$SEAT2\"]}")
+check "two seats, one taken: refused" "$([ "$(settle "$code" "$T2" /tmp/smoke_body)" != ok ] && echo ok)" ok
+check "and neither is held" "$(held)" 0
+code=$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[\"R2-S1\",\"R2-S2\"]}")
+check "two free seats reserved together" "$(settle "$code" "$T2" /tmp/smoke_body)" ok
+check "and both are held" "$(held)" 2
 
 # A waiting room for one: user2 waits until user1 has reserved
 room() { req -H "Authorization: Bearer $1" -X POST "$BASE/api/v1/events/$EVENT/waiting-room" >/dev/null; jq -c "$2" /tmp/smoke_body; }
@@ -117,8 +127,8 @@ check "non-admin cannot set the waiting room" "$(req -H "Authorization: Bearer $
 check "admin turns the waiting room on" "$(req "${AUTH[@]}" -X PUT "$BASE/api/v1/events/$EVENT/waiting-room" -d '{"size":1}')" 200
 check "user1 is let in" "$(room "$T1" .admitted)" true
 check "user2 waits in line" "$(room "$T2" '[.admitted,.position,.length]')" "[false,1,1]"
-check "user2 can't reserve before their turn" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"R2-S10\"}")" 403
-code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_number\":\"R2-S10\"}")
+check "user2 can't reserve before their turn" "$(req -H "Authorization: Bearer $T2" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[\"R2-S10\"]}")" 403
+code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[\"R2-S10\"]}")
 check "user1 reserves" "$(settle "$code" "$T1" /tmp/smoke_body)" ok
 check "user2 is let in" "$(room "$T2" .admitted)" true
 check "admin turns the waiting room off" "$(req "${AUTH[@]}" -X PUT "$BASE/api/v1/events/$EVENT/waiting-room" -d '{"size":0}')" 200

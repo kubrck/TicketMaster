@@ -153,7 +153,7 @@ export default function (data) {
         `${BASE_URL}/api/bookings/reserve`,
         JSON.stringify({
             event_id: data.eventId,
-            seat_number: randomSeat.seat_number,
+            seat_numbers: [randomSeat.seat_number],
         }),
         { headers: authHeaders }
     );
@@ -220,7 +220,6 @@ export default function (data) {
     } else if (reserveRes.status === 201) {
         // Direct sync response (fallback)
         reservationSuccess.add(1);
-        const booking = reserveRes.json();
         check(reserveRes, {
             'reservation successful': (r) => r.status === 201,
         });

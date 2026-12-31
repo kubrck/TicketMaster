@@ -32,14 +32,19 @@ type Booking struct {
 	UpdatedAt   time.Time     `json:"updated_at" db:"updated_at"`
 }
 
-type ReserveSeatRequest struct {
-	EventID    uuid.UUID `json:"event_id" binding:"required"`
-	SeatNumber string    `json:"seat_number" binding:"required"`
+type ReserveSeatsRequest struct {
+	EventID     uuid.UUID `json:"event_id" binding:"required"`
+	SeatNumbers []string  `json:"seat_numbers" binding:"required_without=SeatNumber,omitempty,min=1,max=10,dive,required"` // = repository.MaxTicketsPerUser
+	// shortcut: the old one-seat format, for pages opened before the switch; remove once it is live.
+	SeatNumber string `json:"seat_number" swaggerignore:"true"`
 }
 
-type BulkReserveRequest struct {
-	EventID     uuid.UUID `json:"event_id" binding:"required"`
-	SeatNumbers []string  `json:"seat_numbers" binding:"required,min=1,max=10"` // = repository.MaxTicketsPerUser
+// Seats returns the requested seats, whichever format they came in.
+func (r ReserveSeatsRequest) Seats() []string {
+	if len(r.SeatNumbers) == 0 {
+		return []string{r.SeatNumber}
+	}
+	return r.SeatNumbers
 }
 
 type PurchaseBookingRequest struct {
