@@ -93,6 +93,7 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest) (*mod
 	user, err := s.userRepo.FindByEmail(ctx, req.Email)
 	if err != nil {
 		if errors.Is(err, repository.ErrUserNotFound) {
+			utils.CheckPasswordHash(req.Password, "") // take as long as a wrong password
 			return nil, ErrInvalidCreds
 		}
 		return nil, fmt.Errorf("find user: %w", err)
