@@ -109,7 +109,7 @@ The system uses PostgreSQL's `SELECT FOR UPDATE` with `NOWAIT` to prevent double
 
 **Real-Time Seat Availability**: Clients load the seat map once (cached in Redis for a second), then a WebSocket pushes each seat that changes and only that seat is updated. The map is loaded again after a reconnect and every 30 seconds, in case a message was missed.
 
-**Database Read Replicas**: Set `DB_READ_URL` to send read queries (event pages, seat maps, my bookings) to a replica; writes always use the primary. Right after a user's own seat change, their seat reads go to the primary (read-your-writes). Without `DB_READ_URL`, everything uses the primary.
+**Database Read Replicas**: Set `DB_READ_URL` to send read queries (event pages, seat maps, my bookings) to a replica; writes always use the primary. Right after a user's own seat change, their seat reads go to the primary (read-your-writes). Without `DB_READ_URL`, or while the replica can't be reached, everything uses the primary.
 
 **Event-Aware Admission Control**: Reservation requests are admitted by event ID using Redis-backed fixed windows. Configure with `BOOKING_ADMISSION_WINDOW_SEC`, `BOOKING_ADMISSION_EVENT_LIMIT`, and `BOOKING_ADMISSION_CLIENT_LIMIT`.
 
