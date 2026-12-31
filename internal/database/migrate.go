@@ -30,10 +30,11 @@ func executeMigration(db *sql.DB, migrationSQL string) error {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`SELECT pg_advisory_lock($1)`, migrationAdvisoryLockID); err != nil {
+	// Released when the transaction ends. A session lock would stay with the pooled connection and
+	// keep the next deploy waiting for it.
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, migrationAdvisoryLockID); err != nil {
 		return fmt.Errorf("acquire migration advisory lock: %w", err)
 	}
-	defer tx.Exec(`SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockID)
 
 	if _, err := tx.Exec(migrationSQL); err != nil {
 		return err
