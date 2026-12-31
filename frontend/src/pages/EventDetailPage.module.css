@@ -118,6 +118,33 @@
   color: var(--accent);
 }
 
+/* Stays below the sticky header, so the time is visible anywhere on the seat map */
+.turnTimer {
+  position: sticky;
+  top: 4.5rem;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.125rem 1.25rem;
+  margin-bottom: 1.5rem;
+  padding: 0.625rem 1rem;
+  border-radius: var(--radius-sm);
+  background: var(--ink);
+  color: var(--paper);
+  font-size: 0.875rem;
+}
+
+.turnTimer strong {
+  font-family: var(--font-mono);
+  font-size: 1.25rem;
+}
+
+.turnEnding {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
 .content {
   display: grid;
   gap: 2rem;
@@ -340,6 +367,10 @@
   .sidebar {
     position: sticky;
     top: 5.5rem;
+  }
+
+  .turnTimer + .content .sidebar {
+    top: 8.5rem;
   }
 }
 

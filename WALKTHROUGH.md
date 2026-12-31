@@ -351,6 +351,7 @@ otherwise answer with my position
 - **Nobody is let in while away:** you are only ever let in by your own check-in, so a pass starts when you're there to use it, and someone who closed the page never gets one. The price: their place can stand empty for up to 90 seconds.
 - **The server enforces it:** `/reserve` and `/bulk-reserve` need a pass. The pass is a Redis entry for the logged-in user, not a token, so it can't be copied or shared. Paying needs no pass.
 - **Reserving ends the pass,** so the next person gets in without waiting out the 5 minutes. When a pass runs out unused, you go to the end of the line.
+- **The page shows the time left:** a countdown that stays visible over the seat map and turns red in the last minute. If people are waiting when it ends, the page puts you back in line and says why; if nobody is, you get a new pass and keep your selected seats. The countdown only displays the server's deadline, so changing it in the browser gains nothing.
 - **If Redis is down, everyone is let in.** The waiting room protects the servers and keeps the sale fair; Postgres is what prevents double-booking.
 - **Why Redis, not Kafka:** a Kafka topic can't answer "what's my position?", and people can't leave the middle of it. A sorted set answers both in O(log n).
 - **Why polling, not WebSocket:** the check-in is also how the server knows you are still there.

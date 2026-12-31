@@ -19,8 +19,33 @@ import {
 } from '@/services/bookings';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui';
-import type { Seat, SeatsResponse, SeatStatusType, WaitlistStatus } from '@/types';
+import type { Seat, SeatsResponse, SeatStatusType, WaitingRoomStatus, WaitlistStatus } from '@/types';
 import styles from './EventDetailPage.module.css';
+
+/** Counts down someone's turn in the waiting room. The server decides when it ends; this only shows it. */
+function TurnTimer({ expiresAt }: { expiresAt: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  const left = Math.max(0, Math.floor((new Date(expiresAt).getTime() - now) / 1000));
+  const ending = left < 60;
+
+  return (
+    <div className={`${styles.turnTimer} ${ending ? styles.turnEnding : ''}`}>
+      <span role="timer">
+        <strong>{Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}</strong> left to reserve
+      </span>
+      {/* Changes only once, so a screen reader says it once instead of every second */}
+      <span role="status">
+        {ending
+          ? 'Less than a minute left. Reserve now, or you may lose your turn.'
+          : 'If people are waiting when it ends, you go to the back of the line.'}
+      </span>
+    </div>
+  );
+}
 
 export function EventDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -43,7 +68,12 @@ export function EventDetailPage() {
   const hasWaitingRoom = !!event && event.waiting_room_size > 0;
   const { data: room, error: roomError } = useQuery({
     queryKey: ['waitingRoom', id],
-    queryFn: () => checkInWaitingRoom(id!),
+    queryFn: async (): Promise<WaitingRoomStatus & { turnEnded: boolean }> => {
+      const status = await checkInWaitingRoom(id!);
+      const before = queryClient.getQueryData<WaitingRoomStatus & { turnEnded: boolean }>(['waitingRoom', id]);
+      // Back in line after being inside; stays true until they are let in again
+      return { ...status, turnEnded: !status.admitted && !!before && (before.admitted || before.turnEnded) };
+    },
     enabled: hasWaitingRoom && isAuthenticated,
     refetchInterval: ({ state: { data } }) =>
       data?.expires_at ? Math.max(3_000, new Date(data.expires_at).getTime() - Date.now()) : 3_000,
@@ -157,7 +187,6 @@ export function EventDetailPage() {
       if (error.status !== 403) setReservationError(error.message || 'Reservation failed');
     },
   });
-  const turnEnded = reserveMutation.error?.status === 403; // refused without a pass for the waiting room
 
   const waitlistMutation = useMutation({
     mutationFn: (join: boolean) => (join ? joinWaitlist(id!) : leaveWaitlist(id!)),
@@ -301,7 +330,11 @@ export function EventDetailPage() {
           ) : (
             <>
               <h2 id="line-heading" className={styles.sectionTitle}>You’re in line</h2>
-              {turnEnded && <p className={styles.reservationError} role="alert">Your turn ran out before the seats were reserved.</p>}
+              {room?.turnEnded && (
+                <p className={styles.reservationError} role="alert">
+                  Your time ended, so you’re back in line. Seats you picked but didn’t reserve aren’t held.
+                </p>
+              )}
               {room ? (
                 <p className={styles.place} role="status">
                   <strong>{room.position}</strong> of {room.length}
@@ -321,6 +354,8 @@ export function EventDetailPage() {
           )}
         </section>
       ) : (
+      <>
+      {room?.expires_at && <TurnTimer expiresAt={room.expires_at} />}
       <div className={styles.content}>
         <section className={styles.seatSelection} aria-labelledby="seat-heading">
           <div className={styles.seatHead}>
@@ -408,12 +443,6 @@ export function EventDetailPage() {
                 </span>
               </div>
 
-              {room?.expires_at && (
-                <p className={styles.waitlistNote}>
-                  It’s your turn. Reserve by {new Date(room.expires_at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}, then the next person in line gets in.
-                </p>
-              )}
-
               {reservationError && (
                 <p className={styles.reservationError} role="alert">{reservationError}</p>
               )}
@@ -468,6 +497,7 @@ export function EventDetailPage() {
           </div>
         </aside>
       </div>
+      </>
       )}
     </div>
   );
