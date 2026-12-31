@@ -1,6 +1,6 @@
 # TicketMaster: Complete Walkthrough
 
-*Updated 2026-12-11, matching commit `e7b5ebc`: Kafka (Aiven), the Neon read replica, Razorpay payments and Google sign-in are all live. It covers how the system works end to end, for a user and for an admin, the code that matters, what was fixed and why, and what's still open.*
+*Updated 2026-12-31, matching commit `82a2a13`: Kafka (Aiven), the Neon read replica, Razorpay payments, Google sign-in, the waitlist and the waiting room are all live. It covers how the system works end to end, for a user and for an admin, the code that matters, what was fixed and why, and what's still open.*
 
 ---
 
@@ -94,8 +94,8 @@
 [`cmd/server/main.go`](cmd/server/main.go)
 
 1. **Load config** from environment variables (`DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, limits, and so on).
-2. **Connect to Postgres**, with a pool of up to 25 connections, and the read replica from `DB_READ_URL` (a Neon read replica in the demo; without it, reads use the primary).
-3. **Run migrations** when `RUN_MIGRATIONS_ON_START=true`, creating the 5 tables if they're missing. The Docker startup command also runs `./migrate` first, which is harmless because every statement uses `IF NOT EXISTS`.
+2. **Connect to Postgres**, with a pool of up to 25 connections, and the read replica from `DB_READ_URL` (a Neon read replica in the demo; without it, or while it can't be reached, reads use the primary).
+3. **Run migrations** when `RUN_MIGRATIONS_ON_START=true`, creating the 6 tables if they're missing. A lock in Postgres makes two servers take turns; it belongs to the migration's transaction, so it is free as soon as the migration ends (§13.21). The Docker startup command also runs `./migrate` first, which is harmless because every statement uses `IF NOT EXISTS`.
 4. **Connect to Redis.** Start the **WebSocket hub** and its Redis pub/sub listener, so updates reach clients on any server instance.
 5. **Start background jobs:**
    - the **expiry worker** (Redis queue, checks every 10 s)
@@ -458,7 +458,7 @@ The demo runs it on Aiven's free Kafka. With `KAFKA_BROKERS` set:
    - **Permanent "no"s** (seat taken, ticket limit, expired booking) mark the job `failed` immediately.
    - **Temporary errors** (seat lock busy, database hiccup) are retried up to `QUEUE_MAX_RETRIES` times, then the job moves to a **dead-letter topic** (`*-dlq` by default; the demo points all three at one `dead-letters` topic).
    - **Messages are keyed by event ID,** so one event's bookings stay in order on one partition.
-   - **Offsets are committed after every message, and the worker skips jobs that already finished,** so a crash replays at most one message, harmlessly (at-least-once delivery with an idempotent consumer).
+   - **Offsets are committed after every message, and the worker skips jobs that already finished,** so a crash replays at most one message (at-least-once delivery). A replay can't double-book, but it can report the wrong result in one rare case (§14, #17).
 4. **The frontend polls** `GET /api/v1/bookings/job/:id` until the job is done (`waitForJobCompletion`).
 5. **Booking events** go to `booking-events`. The consumer group `booking-event-consumers` clears the cache and sends the WebSocket updates. Malformed events go to the dead-letter topic.
 6. **A queue monitor** logs alerts when queue lengths or dead-letter counts pass their thresholds.
@@ -573,6 +573,7 @@ Delete a user  → their bookings
 | `TestSeatMapCache` | The seat map is answered from the copy, the copy lasts at most a second, and a read-your-writes request skips it | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/services -run SeatMapCache` |
 | `TestSeatMapShowsOwnChange` | **With a lagging replica, a buyer sees their own hold at once**, through the real routes; visitors without a login, or with a bad token, still get the public map | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/routes` |
 | `seatMap.test.ts` | A change just heard wins over an older seat map; after a few seconds the server's answer wins again | `cd frontend && npm test` |
+| `TestReadsFallBackToPrimary` | Reads keep working when the replica dies under a running server or never answers at startup, and return to it once it is back | `TEST_DATABASE_URL=… go test ./internal/database` |
 | `TestMigrationReleasesLock` | The migration lock is free once a migration ends, so a new version of the server doesn't wait for the old one at startup | `TEST_DATABASE_URL=… go test ./internal/database` |
 | `TestIdempotencyKey` | Replay, 422 for a reused key with another body, retry allowed after a 4xx, blocked after a 5xx | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/middleware` |
 | Payments tests | A fake Razorpay server: paid and unpaid orders, an authorized payment captured once, bad keys, refunds made once and skipped when already refunded; the webhook refuses missing, wrong or tampered signatures; `TestCompletePaidPurchase` (real Postgres) covers paying after the hold ran out, with the seat still free or taken | `go test ./internal/...` |
@@ -694,6 +695,34 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 ### 13.18 Waiting room (Dec 22)
 - Added the waiting room (§5.10), and removed an unused middleware of that name, which was only a rate limit per IP.
 
+### 13.19 Live seat map: too many reloads, and late messages (Dec 31, commit `1b6ec86`)
+- **Every change made every viewer load the whole map again:** 1,000 viewers meant 1,000 loads per booking. **Fix:** load the map once, then update only the seat named in each message. Full loads share a copy that Redis keeps for 1 second (§5.4).
+- **Every change was sent twice, about a second apart.** The booking worker broadcast it, and so did the Kafka event consumer. Once the page trusted each message, a late copy could have shown an old status. **Fix:** with Kafka on, only the event consumer sends updates.
+- **Kafka added a second to every booking.** The Go client waits up to 1 s to fill a batch before sending, and each message here travels alone. **Fix:** `BatchTimeout` of 10 ms. Measured locally: holding a seat went from **1,064 ms to 47 ms**, and buying from 1,079 ms to 118 ms.
+- **Old events could be replayed to live maps.** Without a saved position, the event consumer started at the oldest message. It now starts at the newest.
+- **The 30-second safety reload would never have run on a busy event,** because TanStack Query's `refetchInterval` starts again after every update. It has its own timer now.
+
+### 13.20 Read-your-own-writes never ran (Dec 31, commit `93007cb`)
+- **Problem:** a buyer could hold a seat, load the map again and see it as free while the replica was behind. The code to prevent that existed, and these docs said it worked, but the seat map route is public and never read the login, so it never knew whose map it was.
+- **Fix:** the route reads the token when there is one (`OptionalAuth`). For 30 s after your own change, your map comes from the primary.
+- **Lesson:** each part looked right on its own. The new test goes through the real routes, with a database connection frozen in the past as the lagging replica, and it failed before the fix.
+
+### 13.21 A deploy stuck on "No open ports detected" (Dec 31, commit `d28e0c2`)
+- **Problem:** Render started the new version, which connected to Postgres and then went silent. It was waiting for the migration lock, which the old server still held long after its own migration.
+- **Cause:** `pg_advisory_lock` belongs to the *connection*, and the unlock ran after the transaction had ended, so it failed silently. The lock went back into the connection pool and stayed until that connection was replaced, up to about 5 minutes later. So a deploy only got stuck if the old server had started recently.
+- **Fix:** `pg_advisory_xact_lock`, which Postgres releases when the transaction ends, whether it commits or fails. Reproduced first with two local servers: the second one hung before the fix and was ready in 0.12 s after it.
+- **Impact:** the old version kept serving, so there was no downtime. In the deploy that shipped the fix, all 27 health checks passed.
+
+### 13.22 Smaller problems (Dec)
+- **429 errors that weren't ours:** the API's limits weren't the cause. Render's Cloudflare layer was challenging one internet connection after many requests from it, and stopped after about 80 s without traffic. Before blaming the rate limiter, check whether the 429 is HTML with a `cf-mitigated` header (Cloudflare) or our JSON.
+- **People inside the waiting room could miss their deadline** (commit `7337e9e`). The page only said "Reserve by 7:05 PM". It now has a countdown, a warning in the last minute, and a message that says why you are back in line (§5.10).
+
+### 13.23 A dead replica took the pages down (Dec 31, commit `82a2a13`)
+- **Found by breaking things on purpose:** Redis, Kafka and the replica were each stopped under a running local server. Without Redis or Kafka, bookings still worked. Without the replica, the event list, seat maps and My Tickets all answered 500, because the switch to the primary was only made once, at startup. A replica that accepted connections but never answered also kept the server from starting at all.
+- **Fix:** the read pool's connections go to the replica or, if it can't be reached within 5 s, to the primary ([`read_fallback.go`](internal/database/read_fallback.go)). It is in one place, so no query had to change. Connections are replaced every 5 minutes, which is also how reads return to a replica that is back.
+- **Tested:** the replica was killed under a running server, and 30 requests sent at once right afterwards all succeeded.
+- **Limit:** a replica that freezes in the middle of a query still holds that query up, because queries have no time limit of their own.
+
 ---
 
 ## 14. Still open: honest gaps
@@ -716,6 +745,11 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 | 14 | **Local hold countdown is off on a non-UTC machine** | `bookings.expires_at` is `timestamp without time zone` and Go writes local time, so on an IST laptop My Tickets shows about 5 h 30 min too long. Production runs in UTC, so it's correct there. Fix: `timestamptz`. |
 | 15 | **Waitlist offers are only shown on the site** | Someone who isn't looking misses their 10 minutes and the seat moves on. Fix: email or push. |
 | 16 | **The waiting room is first come, first served, per account** | Someone with ten accounts gets ten places (see 6). Big ticket sites also shuffle everyone who arrived before the sale opened, so a fast connection is no advantage. The seat map API itself stays public: only reserving is blocked without a pass. |
+| 17 | **A crash at the wrong moment can report a held seat as "failed"** | If a Kafka worker dies after the booking commits but before it saves the job's result, the replay finds the seat taken, by the same buyer, and reports a failure. The seat is safe and shows in My Tickets. Fix: recognise the buyer's own booking on replay. |
+| 18 | **A hold can be extended without limit** | Every click on Pay guarantees 5 more minutes, so someone could keep a seat without paying. Fix: a maximum total time, such as 20 minutes. |
+| 19 | **Retrying while rate-limited keeps you limited** | A refused request restarts the 60 s window, so someone who keeps clicking stays blocked. Fix: leave the window's end alone on refusal. |
+| 20 | **The waiting room polls** | Everyone in line checks in every 3 s, so 5,000 people make about 1,700 requests per second, far more than the free server's 120–200. Fix: check in less often further back in the line. |
+| 21 | **Old waitlist rows are never cleaned up** | Rows for events that sold out or have passed stay until the event is deleted. Harmless; a daily job would do. |
 
 ---
 
@@ -725,7 +759,7 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 One transaction per reservation: lock the seat row with `SELECT … FOR UPDATE NOWAIT`, check its status while holding the lock, mark it reserved and insert the booking, then commit. `NOWAIT` makes losers fail immediately with 409 instead of queuing. Proven by a Go test: 50 concurrent buyers, exactly 1 wins.
 
 **"How do you prevent duplicate charges?"**
-Two layers. First, an idempotency middleware: the client sends a key, the first successful response is stored in Redis for 24 h and replayed on retries, a `SETNX` lock handles concurrent duplicates, and keys are scoped per user. Second, the database: `CompletePurchase` locks the booking row and returns it unchanged if it's already purchased.
+Two layers. First, an idempotency middleware: the client sends a key, the first successful response is stored in Redis for 24 h and replayed on retries, a `SETNX` lock handles concurrent duplicates, and keys are scoped per user. Second, the database: `CompletePurchase` locks the booking row and returns it unchanged if it's already purchased. The key covers a repeated *request*; each click on Pay makes a new key, and there it's the single Razorpay order per booking that protects the customer.
 
 **"What happens if someone holds a seat and leaves?"**
 Holds last 10 minutes. A Redis sorted-set queue with leases releases them within about 10 s of expiry, and a database scan every minute catches anything Redis missed. Releases are guarded by `expires_at <= now()`, so a last-second payment wins.
@@ -734,7 +768,16 @@ Holds last 10 minutes. A Redis sorted-set queue with leases releases them within
 It *was* the event-row counter that serialized every booking for an event; I found it while writing the concurrency test and removed it. Now it's the single 0.1-CPU instance (bcrypt-heavy logins most of all), then Postgres connections. Kafka already absorbs booking spikes (202 Accepted, workers drain the queue) and a read replica serves seat maps and event pages. Next: more instances (the server is stateless, and WebSocket fan-out uses Redis pub/sub) and more partitions.
 
 **"How does real-time work across multiple servers?"**
-Each instance runs a WebSocket hub. A booking change is broadcast to local subscribers and published to a Redis channel; every other instance receives it and forwards it to its own clients.
+Each instance runs a WebSocket hub. A booking change is broadcast to local subscribers and published to a Redis channel; every other instance receives it and forwards it to its own clients. Redis is needed even with Kafka, because in a consumer group each event reaches only one instance. The live site runs one instance; this is what allows more.
+
+**"How do you keep the seat map fast and correct?"**
+The page loads it once and then changes only the seat named in each WebSocket message. Full loads come from a copy Redis keeps for 1 second, then from the replica. The map is only a guide: reserving checks the primary under a row lock. After your own change, your reads go to the primary, so you always see your own seat.
+
+**"Tell me about a production problem you solved."**
+A deploy hung with no open port. The new server was waiting for a migration lock that the old one still held: I used a session-level advisory lock, and the unlock ran after the transaction had ended, so it failed silently and the lock stayed with a pooled connection. I reproduced it with two local servers, switched to a transaction-level lock that Postgres releases itself, and added a test (§13.21).
+
+**"Tell me about a performance problem."**
+Every booking through Kafka took over a second. The client library waits up to a second to fill a batch, and my messages travel alone. Setting that to 10 ms took holding a seat from 1,064 ms to 47 ms, measured locally (§13.19).
 
 **"Why is the WebSocket public?"**
 Browsers can't set auth headers on WebSocket connections, and it only streams seat status, which is already public through the REST API. Nothing sensitive goes over it.
@@ -752,7 +795,7 @@ bcrypt makes each guess slow, login returns the same error for a wrong email or 
 URL versioning: everything is under `/api/v1`. The unversioned `/api` still works but marks responses `Deprecation: true` with a `Link` to `/api/v1`, so old clients get a migration window instead of breaking. A breaking change would go in `/api/v2` alongside v1. I chose the URL over a header because it's visible in logs and easy to route and cache.
 
 **"What happens if a Kafka worker crashes mid-job?"**
-Delivery is at-least-once: the offset is committed after each message, so a crash replays at most the one in flight. The worker is idempotent: it checks the job's status in Redis and skips jobs that already finished. The database is the final safety net, because the seat row lock means a replayed reservation can't double-book. I found this by actually killing the worker locally: before the fix, a crash re-ran a whole batch and flipped successful jobs to "failed".
+Delivery is at-least-once: the offset is committed after each message, so a crash replays at most the one in flight. The worker checks the job's status in Redis and skips jobs that already finished. The database is the final safety net, because the seat row lock means a replayed reservation can't double-book. I found this by actually killing the worker locally: before the fix, a crash re-ran a whole batch and flipped successful jobs to "failed".
 
 **"How do payments work, and what if the browser lies?"**
 Razorpay in test mode. Clicking Pay creates a Razorpay order and extends the hold by 5 minutes; card or UPI details go from the browser straight to Razorpay. Afterwards the server asks Razorpay whether the order is paid before it records anything, so a faked "success" gets 402. A signed `order.paid` webhook covers a closed tab. If the payment lands after the hold expired, the customer keeps the seat if it's free; if someone else took it, the payment is refunded automatically.
@@ -770,4 +813,4 @@ Measure real load with k6 through Kafka; Razorpay live mode with an admin refund
 > • Built a ticketing backend in Go with an async booking pipeline on Kafka (202 Accepted, retries, dead-letter topics, SASL/TLS to managed Aiven Kafka) and a synchronous fallback; deployed live on Render, Vercel, Neon (with a read replica) and Upstash.
 > • Integrated Razorpay payments (server-side payment verification, HMAC-signed webhooks, automatic refunds for late payments) and Google sign-in (server-side ID-token verification, verified-email-only account linking).
 > • Prevented double-booking and duplicate charges with PostgreSQL row-level locks (`SELECT … FOR UPDATE NOWAIT`) and per-user Redis idempotency keys, proven by a concurrent integration test (50 simultaneous buyers, exactly 1 wins); removed an event-row lock hotspot that serialized all bookings per event.
-> • Delivered real-time seat maps via WebSocket broadcasts with Redis pub/sub fan-out across instances, load-tested to 60K concurrent connections on a single instance (every update delivered to all 60K, p99 < 440 ms, ~20 KB per connection); smoothed ticket-drop spikes with Redis per-event and per-user admission control and caching, and moved seat-map and event reads to a live PostgreSQL read replica, with read-your-writes routing for a user's own changes.
+> • Delivered real-time seat maps via WebSocket broadcasts with Redis pub/sub fan-out across instances, load-tested to 60K concurrent connections on a single instance (every update delivered to all 60K, p99 < 440 ms, ~20 KB per connection); smoothed ticket-drop spikes with Redis per-event and per-user admission control and caching, and moved seat-map and event reads to a live PostgreSQL read replica, with read-your-writes routing for a user's own seat changes.
