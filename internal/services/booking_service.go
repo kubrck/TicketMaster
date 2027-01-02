@@ -34,6 +34,7 @@ var (
 	ErrSeatNotAvailable   = repository.ErrSeatNotAvailable
 	ErrNotReserved        = repository.ErrBookingNotReserved
 	ErrBookingExpired     = repository.ErrBookingExpired
+	ErrEventOver          = repository.ErrEventOver
 	ErrTicketLimit        = repository.ErrTicketLimitReached
 	ErrSeatsAvailable     = repository.ErrSeatsAvailable
 	ErrSoldOut            = repository.ErrSoldOut

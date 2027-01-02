@@ -27,7 +27,8 @@ const (
 	assistantMaxCalls = 4
 
 	// shortcut: the AI reads the next 30 events itself, add a search term when there are more.
-	assistantMaxEvents = 30
+	assistantMaxEvents     = 30
+	assistantMaxPastEvents = 10
 	// shortcut: the newest 20 orders, page through them when someone has more.
 	assistantMaxOrders = 20
 )
@@ -63,6 +64,7 @@ Looking things up
 - When the fan asks about their own seats, tickets or how long they have to pay, call my_bookings first and answer with their real minutes left, not the general rule.
 - When you know the event and how many people are going, call find_seats straight away. If either is unclear, ask one short question instead.
 - If a request names a budget, compare it with the ticket price before you search for seats, and say so when it doesn't fit.
+- If the fan names a show that is in past_events, say that it is over and when it was, then offer the upcoming ones.
 - If nothing fits, say so and offer the closest thing you found.
 
 What you can't do
@@ -159,7 +161,7 @@ type findSeatsInput struct {
 
 const assistantTools = `[
 {"type":"function","function":{"name":"find_events",
- "description":"Lists the upcoming events, soonest first, with date, ticket price and seats left. Call it whenever the fan asks about events, or names one.",
+ "description":"Lists the upcoming events, soonest first, with date, ticket price and seats left, and the latest past events, which can't be booked. Call it whenever the fan asks about events, or names one.",
  "parameters":{"type":"object","properties":{}}}},
 {"type":"function","function":{"name":"find_seats",
  "description":"Finds up to 3 places at an event where a group can sit side by side right now, and shows them to the fan as a card. Row 1 is at the front.",
@@ -230,10 +232,14 @@ func (t *assistantTurn) findEvents(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	upcoming := make([]eventInfo, 0)
+	upcoming, past := make([]eventInfo, 0), make([]string, 0)
 	for _, e := range events {
-		if e.EventDate.Before(time.Now()) || len(upcoming) == assistantMaxEvents {
+		if e.EventDate.Before(time.Now()) { // named only, so the AI can say a show is over instead of unknown
+			past = append(past, e.Title+", "+t.date(e.EventDate))
 			continue
+		}
+		if len(upcoming) == assistantMaxEvents {
+			break
 		}
 		description := []rune(e.Description)
 		upcoming = append(upcoming, eventInfo{
@@ -242,7 +248,7 @@ func (t *assistantTurn) findEvents(ctx context.Context) (any, error) {
 			HasWaitingRoom: e.WaitingRoomSize > 0,
 		})
 	}
-	return map[string]any{"upcoming_events": upcoming}, nil
+	return map[string]any{"upcoming_events": upcoming, "past_events": past[max(0, len(past)-assistantMaxPastEvents):]}, nil
 }
 
 func (t *assistantTurn) findSeats(ctx context.Context, in findSeatsInput) (any, error) {

@@ -17,6 +17,7 @@ var (
 	ErrNoAvailableSeats   = errors.New("no available seats")
 	ErrBookingNotReserved = errors.New("this booking is no longer on hold")
 	ErrBookingExpired     = errors.New("your hold ran out, so this booking can no longer be paid for")
+	ErrEventOver          = errors.New("this event is over, so its seats can no longer be reserved")
 	ErrTicketLimitReached = fmt.Errorf("ticket limit reached: at most %d tickets per event", MaxTicketsPerUser)
 )
 
@@ -70,12 +71,17 @@ func (r *BookingRepository) CreateReservations(userID, eventID uuid.UUID, seatNu
 	// reservations. The booking insert's foreign key takes the same lock anyway; taking it first
 	// keeps the lock order event -> seat, the same as a delete, so the two can't deadlock.
 	var ticketPrice float64
-	err = tx.QueryRow(`SELECT ticket_price FROM events WHERE id = $1 FOR KEY SHARE`, eventID).Scan(&ticketPrice)
+	var eventDate time.Time
+	err = tx.QueryRow(`SELECT ticket_price, event_date FROM events WHERE id = $1 FOR KEY SHARE`, eventID).Scan(&ticketPrice, &eventDate)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrEventNotFound
 		}
 		return nil, err
+	}
+
+	if eventDate.Before(time.Now()) {
+		return nil, ErrEventOver
 	}
 
 	held, err := lockAndCountTicketsTx(tx, userID, eventID)

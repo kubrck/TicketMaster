@@ -50,7 +50,7 @@ func TestSeatMapShowsOwnChange(t *testing.T) {
 			t.Fatalf("%s: %v", query, err)
 		}
 	}
-	buyer, venue, event := uuid.New(), uuid.New(), uuid.New()
+	buyer, venue, event, over := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	email := "own-change-" + buyer.String() + "@example.com"
 	t.Cleanup(func() {
 		database.DB.Exec(`DELETE FROM venues WHERE id = $1`, venue)
@@ -58,9 +58,11 @@ func TestSeatMapShowsOwnChange(t *testing.T) {
 	})
 	exec(database.DB, `INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'not-a-real-hash', 'Buyer')`, buyer, email)
 	exec(database.DB, `INSERT INTO venues (id, name, address, capacity) VALUES ($1, 'Test Venue', 'Test', 1)`, venue)
-	exec(database.DB, `INSERT INTO events (id, venue_id, title, event_date, ticket_price, total_seats, available_seats, created_by)
-		VALUES ($1, $2, 'Test Event', $3, 10, 1, 1, $4)`, event, venue, time.Now().Add(24*time.Hour), buyer)
-	exec(database.DB, `INSERT INTO seats (event_id, seat_number) VALUES ($1, 'R1-S1')`, event)
+	for id, in := range map[uuid.UUID]time.Duration{event: 24 * time.Hour, over: -24 * time.Hour} {
+		exec(database.DB, `INSERT INTO events (id, venue_id, title, event_date, ticket_price, total_seats, available_seats, created_by)
+			VALUES ($1, $2, 'Test Event', $3, 10, 1, 1, $4)`, id, venue, time.Now().UTC().Add(in), buyer)
+		exec(database.DB, `INSERT INTO seats (event_id, seat_number) VALUES ($1, 'R1-S1')`, id)
+	}
 
 	// A lagging replica: one connection that keeps seeing the database as it is now.
 	replica, err := sql.Open("postgres", dsn)
@@ -103,6 +105,9 @@ func TestSeatMapShowsOwnChange(t *testing.T) {
 	}
 	if w := send("POST", "/bookings/reserve", token, `{"event_id":"`+event.String()+`","seat_numbers":["R1-S1"]}`); w.Code != 201 {
 		t.Fatalf("reserve: %d %s", w.Code, w.Body)
+	}
+	if w := send("POST", "/bookings/reserve", token, `{"event_id":"`+over.String()+`","seat_numbers":["R1-S1"]}`); w.Code != 409 || !strings.Contains(w.Body.String(), "over") {
+		t.Errorf("reserving at an event that is over: %d %s, want 409", w.Code, w.Body)
 	}
 	if got := seatStatus(token); got != "reserved" {
 		t.Errorf("the buyer's own map says %s, want reserved", got)

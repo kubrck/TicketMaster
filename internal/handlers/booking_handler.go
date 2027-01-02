@@ -121,6 +121,7 @@ var bookingErrors = []struct {
 	{services.ErrSeatNotAvailable, http.StatusConflict},
 	{services.ErrNoAvailableSeats, http.StatusConflict},
 	{services.ErrTicketLimit, http.StatusConflict},
+	{services.ErrEventOver, http.StatusConflict},
 	{services.ErrSeatsAvailable, http.StatusConflict},
 	{services.ErrSoldOut, http.StatusConflict},
 	{services.ErrAlreadyHolding, http.StatusConflict},

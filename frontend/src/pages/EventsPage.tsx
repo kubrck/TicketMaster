@@ -18,8 +18,9 @@ export function EventsPage() {
     queryFn: getEvents,
   });
 
+  const upcoming = (events ?? []).filter((event: Event) => new Date(event.event_date) >= new Date());
   const term = searchTerm.trim().toLowerCase();
-  const filteredEvents = [...(events ?? [])]
+  const filteredEvents = upcoming
     .filter((event: Event) =>
       event.title.toLowerCase().includes(term) ||
       (event.description ?? '').toLowerCase().includes(term) ||
@@ -32,7 +33,7 @@ export function EventsPage() {
       <header className={styles.header}>
         <div>
           <p className={styles.eyebrow}>
-            {events ? `${events.length} ${events.length === 1 ? 'event' : 'events'} on sale` : 'On sale'}
+            {events ? `${upcoming.length} ${upcoming.length === 1 ? 'event' : 'events'} on sale` : 'On sale'}
           </p>
           <h1 className={styles.title}>All events</h1>
         </div>

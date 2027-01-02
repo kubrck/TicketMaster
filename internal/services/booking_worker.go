@@ -108,7 +108,7 @@ func (w *PurchaseWorker) processPurchaseJob(ctx context.Context, job *queue.Purc
 // (ErrSeatBeingBooked) and database errors are temporary, so they are retried.
 func IsPermanentBookingError(err error) bool {
 	for _, permanent := range []error{
-		ErrSeatNotAvailable, ErrNoAvailableSeats, ErrTicketLimit, ErrEventNotFound, ErrSeatNotFound,
+		ErrSeatNotAvailable, ErrNoAvailableSeats, ErrTicketLimit, ErrEventNotFound, ErrEventOver, ErrSeatNotFound,
 		ErrNoSeatsRequested, ErrTooManySeats, ErrBookingNotFound, ErrUnauthorized, ErrNotReserved, ErrBookingExpired,
 		ErrPaymentIntentMissing, ErrPaymentNotCompleted, ErrPaidAfterExpiry,
 	} {

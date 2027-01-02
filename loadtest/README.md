@@ -43,7 +43,7 @@ curl -X POST http://localhost:8080/api/events \
     "name": "Load Test Concert",
     "description": "A concert for load testing",
     "venue_id": "<venue_id>",
-    "event_date": "2026-12-31T20:00:00Z",
+    "event_date": "2030-12-31T20:00:00Z",
     "ticket_price": 50.00,
     "total_seats": 500
   }'

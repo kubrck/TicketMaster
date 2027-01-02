@@ -63,7 +63,8 @@ export function EventDetailPage() {
   });
 
   // A busy event has a waiting room. Checking in keeps your place, and tells you when it's your turn.
-  const hasWaitingRoom = !!event && event.waiting_room_size > 0;
+  const isOver = !!event && new Date(event.event_date) < new Date();
+  const hasWaitingRoom = !!event && !isOver && event.waiting_room_size > 0;
   const { data: room, error: roomError } = useQuery({
     queryKey: ['waitingRoom', id],
     queryFn: async (): Promise<WaitingRoomStatus & { turnEnded: boolean }> => {
@@ -78,7 +79,7 @@ export function EventDetailPage() {
     refetchIntervalInBackground: true, // or switching tabs would lose your place
     gcTime: 0, // an old answer says nothing about your turn now
   });
-  const mayShop = !!event && (!hasWaitingRoom || !!room?.admitted);
+  const mayShop = !!event && !isOver && (!hasWaitingRoom || !!room?.admitted);
 
   const { data: seatsData, isLoading: seatsLoading } = useQuery({
     queryKey: ['seats', id],
@@ -292,10 +293,12 @@ export function EventDetailPage() {
               <dd>{event.venue.name}, {event.venue.city}</dd>
             </div>
           )}
-          <div>
-            <dt>Seats left</dt>
-            <dd>{seatsLeft} of {event.total_seats}</dd>
-          </div>
+          {!isOver && (
+            <div>
+              <dt>Seats left</dt>
+              <dd>{seatsLeft} of {event.total_seats}</dd>
+            </div>
+          )}
           <div>
             <dt>Price</dt>
             <dd>{formatPrice(event.ticket_price)}</dd>
@@ -303,7 +306,13 @@ export function EventDetailPage() {
         </dl>
       </header>
 
-      {!mayShop ? (
+      {isOver ? (
+        <section className={styles.waitingRoom} aria-labelledby="over-heading">
+          <h2 id="over-heading" className={styles.sectionTitle}>This event is over</h2>
+          <p>Its seats can no longer be reserved. Tickets you bought are still in My tickets.</p>
+          <Button variant="secondary" size="lg" onClick={() => navigate('/events')}>See upcoming events</Button>
+        </section>
+      ) : !mayShop ? (
         <section className={styles.waitingRoom} aria-labelledby="line-heading">
           {!isAuthenticated ? (
             <>

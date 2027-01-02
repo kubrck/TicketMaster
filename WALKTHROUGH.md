@@ -762,6 +762,11 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 - **Found by using it, not by the test:** asked "how long do I have to pay?" in the middle of a chat, it answered "10 minutes" from its rules instead of checking the minutes left. All 25 test questions had missed this, because that one was only asked at the start of a chat.
 - **Fix:** its rules now say to look up the real hold first, and the test asks the question mid-chat.
 
+### 13.27 Shows that were over could still be booked (Jan 2)
+- **Found by using the live site:** the events page listed a December show as on sale, while the assistant said "we don't have" it. Checking why showed the real problem: nothing in the booking code looked at the date.
+- **Fix:** the reservation transaction now refuses an event that has started (409). The events page lists upcoming shows only, an old link says "This event is over", and the assistant says when a show was instead of claiming it doesn't exist.
+- **Still possible:** in the first minutes after a show starts, a hold that runs out is still offered to the waitlist.
+
 ---
 
 ## 14. Still open: honest gaps

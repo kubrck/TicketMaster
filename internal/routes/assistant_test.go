@@ -161,12 +161,12 @@ func TestAssistant(t *testing.T) {
 		}
 
 		lookups := sent[1]
-		for _, want := range []string{"signed-1", "Assistant Blues Night", "R2-S1", `minutes_left_to_pay\":7`} {
+		for _, want := range []string{"signed-1", "Assistant Blues Night", "R2-S1", `minutes_left_to_pay\":7`, `past_events\":[\"Assistant Old Show`} {
 			if !strings.Contains(lookups, want) {
 				t.Errorf("the AI wasn't told %s", want)
 			}
 		}
-		for _, secret := range []string{"R1-S5", "Assistant Old Show"} { // someone else's ticket, a past event
+		for _, secret := range []string{"R1-S5", past.String()} { // someone else's ticket, the id of a past event
 			if strings.Contains(lookups, secret) {
 				t.Errorf("the AI was told %s", secret)
 			}
