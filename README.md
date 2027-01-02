@@ -37,6 +37,7 @@ A high-concurrency event ticketing system built with Go, PostgreSQL, and Redis.
 - Rate limiting for high-traffic scenarios
 - **Waiting room** for busy events: an admin sets how many people may choose seats at once, and the rest wait in a first come, first served line in Redis with their live position. Try it with a simulated crowd: `JWT_SECRET=... go run ./loadtest/crowd -event <id> -people 200`
 - Waitlist for full events: first come, first served, 10 minutes to pay, then the next person
+- **Booking assistant**: ask in plain words for events, seats together or your own bookings. The AI can only look things up; seats are held by your click
 
 ### Quick Start with Docker
 
@@ -109,7 +110,7 @@ The system uses PostgreSQL's `SELECT FOR UPDATE` with `NOWAIT` to prevent double
 
 **Real-Time Seat Availability**: Clients load the seat map once (cached in Redis for a second), then a WebSocket pushes each seat that changes and only that seat is updated. The map is loaded again after a reconnect and every 30 seconds, in case a message was missed.
 
-**Database Read Replicas**: Set `DB_READ_URL` to send read queries (event pages, seat maps, my bookings) to a replica; writes always use the primary. Right after a user's own seat change, their seat reads go to the primary (read-your-writes). Without `DB_READ_URL`, or while the replica can't be reached, everything uses the primary.
+**Database Read Replicas**: Set `DB_READ_URL` to send read queries (event pages, seat maps) to a replica; writes and My Tickets always use the primary. Right after a user's own seat change, their seat reads go to the primary (read-your-writes). Without `DB_READ_URL`, or while the replica can't be reached, everything uses the primary.
 
 **Event-Aware Admission Control**: Reservation requests are admitted by event ID using Redis-backed fixed windows. Configure with `BOOKING_ADMISSION_WINDOW_SEC`, `BOOKING_ADMISSION_EVENT_LIMIT`, and `BOOKING_ADMISSION_CLIENT_LIMIT`.
 
@@ -157,6 +158,19 @@ Flow: **Pay** calls `POST /api/v1/bookings/:id/payment`, which creates a Razorpa
 3. While the OAuth app is in Testing, add test users under **Audience**, or publish it.
 
 The backend verifies Google's ID token (signature, audience, issuer, expiry) at `POST /api/v1/auth/google` and returns the usual JWT. It links an existing account only when Google is authoritative for the email (a verified `@gmail.com` address or a Workspace account with the `hd` claim), and creates password-less accounts for new emails. Without a client ID, the endpoint returns 404 and the button is hidden.
+
+## Booking assistant
+
+1. Create a key in [Google AI Studio](https://aistudio.google.com/api-keys) and set it on the server as `GEMINI_API_KEY`. The free tier needs no billing. Without a key the chat says it can't answer, and the rest of the site is unaffected.
+2. Google may use free-tier chats to improve its products. The chat panel says so.
+
+Flow: `POST /api/v1/assistant/chat` sends the question to Gemini, which can ask for three read-only lookups: events, free seats side by side, and the signed-in user's own bookings. The server runs them and builds the seat cards itself, so a card never shows a seat the AI made up. **Hold seats** on a card is the normal `/bookings/reserve` call. Limits: 5 messages a minute and 50 a day per IP.
+
+To score it on 25 questions with the real AI (about 5 minutes; needs an empty, migrated database):
+
+```bash
+ASSISTANT_EVAL=1 GEMINI_API_KEY=... TEST_DATABASE_URL=postgres://... go test ./internal/services -run AssistantEval -v
+```
 
 ## Railway Deployment with Kafka
 

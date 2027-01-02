@@ -17,6 +17,9 @@ import (
 	"github.com/segmentio/kafka-go/sasl/scram"
 )
 
+// DefaultGeminiURL is Gemini's OpenAI-style API.
+const DefaultGeminiURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+
 type Config struct {
 	Server    ServerConfig
 	Database  DatabaseConfig
@@ -29,6 +32,9 @@ type Config struct {
 	Razorpay  RazorpayConfig
 	// GoogleClientID is the OAuth web client ID that Google sign-in tokens must be issued for; empty turns Google sign-in off.
 	GoogleClientID string
+	// GeminiAPIKey runs the booking assistant; empty turns the assistant off.
+	GeminiAPIKey string
+	GeminiURL    string
 }
 
 type ServerConfig struct {
@@ -269,6 +275,8 @@ func Load() (*Config, error) {
 			Currency:      getEnv("RAZORPAY_CURRENCY", "INR"),
 		},
 		GoogleClientID: getEnv("GOOGLE_CLIENT_ID", ""),
+		GeminiAPIKey:   getEnv("GEMINI_API_KEY", ""),
+		GeminiURL:      getEnv("GEMINI_URL", DefaultGeminiURL),
 	}
 
 	var err error

@@ -98,6 +98,7 @@ func SetupRoutes(
 	bookingHandler := handlers.NewBookingHandler(bookingService, bookingQueue, cfg.Razorpay)
 	waitlistHandler := handlers.NewWaitlistHandler(services.NewWaitlistService(repository.NewWaitlistRepository()))
 	waitingRoomHandler := handlers.NewWaitingRoomHandler(waitingRoom, eventService)
+	assistantHandler := handlers.NewAssistantHandler(services.NewAssistantService(cfg, eventService, bookingService))
 	wsHandler := handlers.NewWebSocketHandler(hub)
 
 	authMiddleware := middleware.NewAuthMiddleware(cfg)
@@ -176,6 +177,12 @@ func SetupRoutes(
 		bookings.POST("/:id/payment", bookingHandler.StartPayment)
 		bookings.GET("/:id", bookingHandler.GetBooking)
 		bookings.DELETE("/:id", bookingHandler.CancelBooking)
+
+		// The AI's free tier is small and shared by everyone, and a message takes about 3 calls to it.
+		protected.POST("/assistant/chat",
+			rateLimiter.PerIP("assistant-minute", 5, time.Minute),
+			rateLimiter.PerIP("assistant-day", 50, 24*time.Hour),
+			assistantHandler.Chat)
 
 		// Public: browsers can't send auth headers on WebSockets, and it only streams
 		// seat status, which GET /events/:id/seats already serves without auth.

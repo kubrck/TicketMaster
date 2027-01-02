@@ -1,6 +1,6 @@
 # TicketMaster: Complete Walkthrough
 
-*Updated 2026-12-31, matching commit `82a2a13`: Kafka (Aiven), the Neon read replica, Razorpay payments, Google sign-in, the waitlist and the waiting room are all live. It covers how the system works end to end, for a user and for an admin, the code that matters, what was fixed and why, and what's still open.*
+*Updated 2027-01-02, with the booking assistant (§5.12) and the My Tickets fix (§13.25): Kafka (Aiven), the Neon read replica, Razorpay payments, Google sign-in, the waitlist and the waiting room are all live. It covers how the system works end to end, for a user and for an admin, the code that matters, what was fixed and why, and what's still open.*
 
 ---
 
@@ -116,6 +116,7 @@ RequestID        → each request gets an ID, printed in every log line (request
 AccessLog        → method, path, status, latency
 SimpleRateLimit  → 1000 requests/min per client IP (Redis)
                    login/register/Google sign-in: 20/min per IP · WebSocket connects: 30/min per IP
+                   booking assistant: 5/min and 50/day per IP
 RequireAuth      → protected routes only: verify the JWT
 RequireAdmin     → admin routes only: role must be "admin"
 ```
@@ -144,7 +145,7 @@ return 1
 | Access | Routes |
 |---|---|
 | **Public** | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/google`, `GET /api/v1/events`, `GET /api/v1/events/:id`, `GET /api/v1/events/:id/seats`, `GET /api/v1/ws`, `/health`, `/metrics`, `/docs`; `POST /api/v1/webhooks/razorpay` (no login: authenticated by Razorpay's signature) |
-| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/:id/payment`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id`, `GET`, `POST` and `DELETE /api/v1/events/:id/waitlist`, `POST` and `DELETE /api/v1/events/:id/waiting-room` |
+| **Logged in** | `GET /api/v1/auth/me`, `POST /api/v1/bookings/reserve`, `POST /api/v1/bookings/:id/payment`, `POST /api/v1/bookings/purchase`, `GET /api/v1/bookings/my-bookings`, `GET /api/v1/bookings/:id`, `DELETE /api/v1/bookings/:id`, `GET /api/v1/bookings/job/:job_id`, `GET`, `POST` and `DELETE /api/v1/events/:id/waitlist`, `POST` and `DELETE /api/v1/events/:id/waiting-room`, `POST /api/v1/assistant/chat` |
 | **Admin** | `POST /api/v1/venues`, `GET /api/v1/venues`, `GET /api/v1/venues/:id`, `POST /api/v1/events`, **`DELETE /api/v1/events/:id`**, `PUT /api/v1/events/:id/waiting-room`, `GET /api/v1/admin/users`, `POST /api/v1/admin/users/:id/promote` and `/demote`, `GET /api/v1/admin/queue-metrics` |
 
 **Versioning:** every endpoint lives under **`/api/v1`**. The old unversioned `/api/...` paths still work as a **deprecated alias**: same handlers, same rate-limit budgets, and responses carry `Deprecation: true` and `Link: </api/v1>; rel="successor-version"`. A breaking change would go in `/api/v2` while `/api/v1` keeps serving existing clients; once traffic to the old version stops, it's removed.
@@ -267,7 +268,7 @@ COMMIT;      -- any error → ROLLBACK, so nothing is half-done
 **Several seats at once.** Pick up to 10 seats on the map; the same transaction holds all of them or none. The bookings share a `group_id`, and from then on the group is one order: one Razorpay payment for the full amount, and purchase, cancel and expiry always apply to all of it. If a late payment arrives and even one seat is gone, none are given and the whole payment is refunded. That is also why the list is one Kafka job: one job per seat could hold some and not others. Several seats used to have their own endpoint (§13.24).
 
 ### 5.6 My Tickets: `GET /api/v1/bookings/my-bookings`
-- **One SQL join** returns each booking with its event title, date, seat number and venue. It reads from the replica, and unlike seat reads it has no read-your-writes marker, so a change you just made can take a moment (replica lag) to show (§14).
+- **One SQL join** returns each booking with its event title, date, seat number and venue. It reads from the primary, so a seat you just held is always there (§13.25).
 - **Held bookings** show a *"min left to pay"* countdown, updated every 30 s, plus **Pay** and **Cancel** buttons.
 - **Purchased bookings** show **Confirmed**; cancelled and expired ones are listed under past bookings.
 
@@ -370,6 +371,20 @@ Booking:  reserved ──► purchased | cancelled | expired
           expired/cancelled ──late payment, seat still free──► purchased
                             ──late payment, seat taken──────► refunded, stays expired
 ```
+
+### 5.12 The booking assistant: `POST /api/v1/assistant/chat`
+Ask in plain words, in English or Hinglish: "3 seats together near the front for the blues show", or "how long do I have to pay?". The chat opens from a button in the header.
+
+1. **The page sends the last 10 messages.** The server stores no chat.
+2. **Gemini decides which lookup it needs.** It has three: `find_events`, `find_seats` and `my_bookings`. At most 4 calls to the AI per question, and 12 seconds in all.
+3. **Our code runs the lookup** and sends the result back. [`seat_finder.go`](internal/services/seat_finder.go) finds seats side by side; the AI never works out seats, prices or minutes left.
+4. **The seat cards are built from the lookup, not from the AI's text,** so a card can't show a made-up seat.
+5. **The fan clicks Hold seats.** That is the normal `/bookings/reserve` call, with the same locks and limits. For an event with a waiting room, the card says **Join the line** instead.
+
+- **Why it is safe to let an AI in:** every lookup only reads, and the user comes from the login token. A trick question can't book, pay or show someone else's tickets, because no lookup does that.
+- **If the AI is slow, down or out of free calls,** the chat says so and links to the events page. The answer is always 503, never 401, because a 401 would log the fan out.
+- **Privacy:** the messages and the lookup results (events, the fan's own bookings) go to Google, whose free tier may use them to improve its products. Name and email are not sent. The panel says this above the message box.
+- **Code:** [`assistant_service.go`](internal/services/assistant_service.go) (rules, lookups), [`gemini.go`](internal/services/gemini.go) (the API call), `Assistant.tsx` (the panel).
 
 ---
 
@@ -495,6 +510,7 @@ Delete a user  → their bookings
 | `seatmap:<id>` | Seat map shared by everyone watching the event | 1 s |
 | `ratelimit:simple:<ip>` | 1000 requests/min per IP | 1 min |
 | `ratelimit:auth:<ip>`, `ratelimit:ws:<ip>` | 20 logins/sign-ups, 30 WebSocket connects per IP per min | 1 min |
+| `ratelimit:assistant-minute:<ip>`, `ratelimit:assistant-day:<ip>` | 5 assistant messages/min and 50/day per IP | 1 min, 24 h |
 | admission counters (per event, per user) | Reservation admission control | 60 s |
 | `waitingroom:{<event>}:line`, `:seen`, `:inside`, `:next` | Waiting room: the line, last check-ins, passes, arrival counter | 1 h after the last check-in |
 | `idempotency:<user>:<key>` | Saved purchase response | 24 h |
@@ -515,6 +531,7 @@ Delete a user  → their bookings
 |---|---|
 | `context/AuthContext.tsx` | Login state, token storage, login/register/Google sign-in/logout |
 | `components/GoogleSignInButton.tsx` | Loads Google Identity Services and renders Google's button; hidden without `VITE_GOOGLE_CLIENT_ID` |
+| `components/Assistant.tsx` | The booking assistant's chat and seat cards (§5.12), opened from the header |
 | `components/ProtectedRoute.tsx` | Redirects to `/login` if logged out; `requireAdmin` sends non-admins home |
 | `components/layout/Header.tsx` | Navigation; the **Admin** link only for admins; theme toggle |
 | `pages/HomePage.tsx` | Hero, "next up" ticket, on-sale list |
@@ -536,6 +553,7 @@ Delete a user  → their bookings
 - **Secrets:** they live in Render's environment variables and the local `.env`, which is git-ignored. `.dockerignore` keeps `.env` out of the image.
 - **Environment variables added in December** (all in `.env.example`):
   - Render: `DB_READ_URL` (replica); `KAFKA_BROKERS`, `KAFKA_SASL_MECHANISM`, `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_TLS`, `KAFKA_CA_CERT`, the topic settings; `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`; `GOOGLE_CLIENT_ID`.
+  - Render, for the assistant: `GEMINI_API_KEY` from Google AI Studio, with billing left off.
   - Vercel: `VITE_GOOGLE_CLIENT_ID`. It's built into the page, so changing it needs a new deploy.
   - Razorpay dashboard (test mode): a webhook to `https://ticketmaster-l6oa.onrender.com/api/v1/webhooks/razorpay` for `order.paid`, with the same secret as `RAZORPAY_WEBHOOK_SECRET`.
   - Google Cloud: an OAuth web client whose authorized JavaScript origins are the Vercel site and `http://localhost:5173`.
@@ -556,6 +574,7 @@ Delete a user  → their bookings
 | Aiven Kafka (Free-0) | 5 topics, 2 partitions, **powers off after ~24 h idle** | Power it on before a demo; bookings fall back to synchronous meanwhile |
 | Razorpay | Test mode | Free; no real money moves |
 | Google sign-in | Free | While the OAuth app is in "Testing", only listed test users can sign in |
+| Gemini (3.5 Flash-Lite) | 15 calls/min and 500/day, shared by all visitors | A question takes 2–3 calls: about 5 questions a minute |
 
 **Never use an uptime pinger** to keep Render awake. Running all month, it would use up Neon's compute hours by about day 16 and push past Upstash's command limit.
 
@@ -565,7 +584,7 @@ Delete a user  → their bookings
 
 | Test | What it proves | Run it |
 |---|---|---|
-| `scripts/smoke_test.sh` | **40 end-to-end checks (42 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **more than 10 seats at once refused**, **two seats held together, or neither if one is taken**, **a waiting room for one (the second person waits, can't reserve, then gets in)**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
+| `scripts/smoke_test.sh` | **42 end-to-end checks (44 with Razorpay keys)**: health, **CORS preflight**, **the legacy `/api` alias**, admin, venue and event creation, **a forged Google token refused**, **weak password refused**, 10 users racing for 1 seat (1 wins), seat blocking, start payment, **with Razorpay: an unpaid purchase refused and an unsigned webhook refused** (it then marks the booking paid in the database, as the webhook would, since a script can't pay through the checkout), purchase, idempotent replay, **another user's same key isn't replayed**, my-bookings, 403s for non-admins, **more than 10 seats at once refused**, **two seats held together, or neither if one is taken**, **a waiting room for one (the second person waits, can't reserve, then gets in)**, **the assistant needs a login, and answers or says it can't**, **delete refused with a sale (409), then forced (204)**. Works with Kafka on (follows the 202 jobs) or off, and prints which mode ran. Deletes everything it created. Uses 16 of the 20 auth calls per minute, so wait a minute between runs. | `./scripts/smoke_test.sh [base_url]` |
 | `TestReserveSeatConcurrentBuyers` | **50 goroutines race for one seat** against real Postgres. Checks exactly 1 winner, 49 clean rejections, 1 active booking, the right seats held and free, **1 seat left** (computed count), and exactly 1 live update. Passes under `-race`. | below |
 | `TestReserveSeatTicketLimit` | **One buyer fires 12 reservations at once**: exactly 10 succeed and 2 get the ticket-limit error. It caught a real bug in the first version (below). | below |
 | `TestDeleteEventProtectsSoldTickets` | An event with a sold ticket is refused without `force`, the purchase survives, the forced delete removes everything, and a second delete gets "not found" | below |
@@ -573,7 +592,10 @@ Delete a user  → their bookings
 | `waiting_room_test.go` | **Never more inside than allowed**: 200 people arrive at once at a room for 10, and everyone gets a turn. Also: strict order, each way a place frees up, and everyone let in when Redis is down | `TEST_REDIS_URL=redis://localhost:6379 go test ./internal/services -run WaitingRoom` |
 | `booking_atomicity_test.go` | **Reserving several seats is all-or-nothing** (no rows and no live-map updates after a failure), **a delete waits for a purchase in progress** and is then refused, the database refuses a second active booking per seat, and a paid booking whose seat is gone is refunded once (fake store and gateway, no database needed) | below |
 | `TestSeatMapCache` | The seat map is answered from the copy, the copy lasts at most a second, and a read-your-writes request skips it | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/services -run SeatMapCache` |
-| `TestSeatMapShowsOwnChange` | **With a lagging replica, a buyer sees their own hold at once**, through the real routes; visitors without a login, or with a bad token, still get the public map | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/routes` |
+| `TestSeatMapShowsOwnChange` | **With a lagging replica, a buyer sees their own hold at once**, through the real routes; My Tickets shows it too; visitors without a login, or with a bad token, still get the public map | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/routes` |
+| `TestAssistant` | **The assistant through the real routes, with a stand-in AI**: finds seats and holds none, is never told about other people's tickets, stops after 4 calls, and every failure is a clean 503 | `TEST_DATABASE_URL=… TEST_REDIS_URL=… go test ./internal/routes -run Assistant` |
+| `TestAssistantEval` | **25 questions to the real AI**: plain, vague, Hinglish, follow-ups and tricks. Checks each answer, that every seat offered is free, that nothing was made up, and that no booking changed. Jan 2: **25 of 25 understood, 0 unsafe**, typically 1.6 s, slowest 2.6 s | See the README; only runs with `ASSISTANT_EVAL=1` |
+| `TestFindSeatsTogether` | Seats side by side: gaps, row ends, S10 after S9, groups bigger than a row | `go test ./internal/services -run FindSeats` |
 | `seatMap.test.ts` | A change just heard wins over an older seat map; after a few seconds the server's answer wins again | `cd frontend && npm test` |
 | `TestReadsFallBackToPrimary` | Reads keep working when the replica dies under a running server or never answers at startup, and return to it once it is back | `TEST_DATABASE_URL=… go test ./internal/database` |
 | `TestMigrationReleasesLock` | The migration lock is free once a migration ends, so a new version of the server doesn't wait for the old one at startup | `TEST_DATABASE_URL=… go test ./internal/database` |
@@ -731,6 +753,15 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 - **Cost:** a booking for several seats now waits for a worker like any other, and the page asks for the result once a second, so it can take about a second longer.
 - **For the switch:** the old one-seat format still works, both in requests and in jobs already queued. A page opened before the update gets a 404 when it books several seats, until it is reloaded.
 
+### 13.25 My Tickets could miss a hold you just made (Jan 2)
+- **Problem:** My Tickets read from the replica, which can be a moment behind. That was a known gap, and the assistant made it matter: its card says "Pay in My tickets" right after a hold.
+- **Fix:** that one query reads from the primary. It is one person's own rows, so the load is small. Seat maps and event pages still use the replica.
+- **Tested** through the real routes with a lagging replica; the test failed before the fix.
+
+### 13.26 The assistant quoted a rule instead of looking (Jan 2)
+- **Found by using it, not by the test:** asked "how long do I have to pay?" in the middle of a chat, it answered "10 minutes" from its rules instead of checking the minutes left. All 25 test questions had missed this, because that one was only asked at the start of a chat.
+- **Fix:** its rules now say to look up the real hold first, and the test asks the question mid-chat.
+
 ---
 
 ## 14. Still open: honest gaps
@@ -740,7 +771,7 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 | 1 | **Say "60K concurrent WebSocket connections", not "50K+ concurrent requests"** | **60K concurrent WebSocket connections is measured** (§12): one instance, on a laptop. HTTP throughput is only measured on Render's free plan (about 120–200 API requests per second). Nothing has measured "50K concurrent requests", and the README no longer claims it. |
 | 2 | **Payments are in test mode** | Going live needs Razorpay account activation (KYC) and live keys. There's no admin refund screen; refunds only happen automatically for late payments. |
 | 3 | **Events are published after the commit, not with it** | If the process dies between the two, the booking is safe but its cache clear and live update are lost. Fix: a transactional outbox. |
-| 4 | **My Tickets reads from the replica without read-your-writes** | Seat reads switch to the primary right after your own change; the my-bookings query doesn't, so a booking you just changed can show its old state for a moment (replica lag). |
+| 4 | **The assistant runs on a free AI plan** | All visitors share 15 AI calls a minute and 500 a day, so a few busy people can use it up; the chat then says it can't answer. Going over 50 messages a day also keeps an IP out until 24 h after its last try (see 19). Fix: a paid plan with a spending cap, and limits per account. |
 | 5 | **Tokens can't be revoked** | JWTs live 24 h in `localStorage`; a logout or password change doesn't end old sessions. Rotating `JWT_SECRET` on Render logs everyone out. |
 | 6 | **The ticket limit is per account** | Sign-up needs no email verification, so a determined scalper can make more accounts (slowed by the 20/min sign-up limit). Google sign-in only accepts verified emails, but anyone can make Google accounts. Real fixes: phone verification, CAPTCHA, a queue. |
 | 7 | **Free tier can be flooded** | Any 0.1-CPU server can be overwhelmed by enough traffic; the limits raise the cost, they don't make it immune. |
@@ -757,7 +788,8 @@ Running the Kafka path end to end in Docker (reserve, purchase, 10 buyers racing
 | 18 | **A hold can be extended without limit** | Every click on Pay guarantees 5 more minutes, so someone could keep a seat without paying. Fix: a maximum total time, such as 20 minutes. |
 | 19 | **Retrying while rate-limited keeps you limited** | A refused request restarts the 60 s window, so someone who keeps clicking stays blocked. Fix: leave the window's end alone on refusal. |
 | 20 | **The waiting room polls** | Everyone in line checks in every 3 s, so 5,000 people make about 1,700 requests per second, far more than the free server's 120–200. Fix: check in less often further back in the line. |
-| 21 | **Old waitlist rows are never cleaned up** | Rows for events that sold out or have passed stay until the event is deleted. Harmless; a daily job would do. |
+| 21 | **The assistant's score is a small sample** | 25 questions, written by the developer, on made-up events. Real fans will ask things it gets wrong. That is why it can only look things up. |
+| 22 | **Old waitlist rows are never cleaned up** | Rows for events that sold out or have passed stay until the event is deleted. Harmless; a daily job would do. |
 
 ---
 
@@ -814,8 +846,11 @@ The browser gets an ID token from Google; the server verifies its signature agai
 **"How is admin access enforced?"**
 The role is inside the signed JWT. The UI hides admin pages, but the server's `RequireAdmin` middleware is what enforces it; calling admin endpoints directly as a user returns 403.
 
+**"How did you add AI, and can it go wrong?"**
+A booking assistant. The AI understands the question and picks one of three read-only lookups; my code runs it and builds the seat card. It can't book, pay or see other people's tickets, because no lookup does that, so the worst a trick question gets is a wrong sentence. Holding a seat still takes the fan's own click and goes through the same row lock. I scored it on 25 questions, including Hinglish and tricks: 25 understood, no made-up seats. Using it by hand still found a mistake the test had missed (§13.26).
+
 **"What would you do next?"**
-Measure real load with k6 through Kafka; Razorpay live mode with an admin refund screen; read-your-writes for My Tickets; Redis-based seat holds for extreme spikes; frontend retries for cold starts; revocable sessions and audit logs for admin actions.
+Measure real load with k6 through Kafka; Razorpay live mode with an admin refund screen; Redis-based seat holds for extreme spikes; frontend retries for cold starts; revocable sessions and audit logs for admin actions.
 
 ### Resume bullets (accurate as of now)
 > • Built a ticketing backend in Go with an async booking pipeline on Kafka (202 Accepted, retries, dead-letter topics, SASL/TLS to managed Aiven Kafka) and a synchronous fallback; deployed live on Render, Vercel, Neon (with a read replica) and Upstash.

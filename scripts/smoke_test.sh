@@ -77,6 +77,7 @@ wins=0; for i in $(seq 1 10); do
 done
 check "concurrent reserve: exactly 1 winner of 10" "$wins" 1
 
+sleep 1.1   # the shared seat map copy lives for 1 s and may still show the seat just won as free
 SEAT2=$(req "$BASE/api/v1/events/$EVENT/seats" >/dev/null; jq -r '[(.seats // .)[] | select(.status=="available")][0].seat_number' /tmp/smoke_body)
 code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve" -d "{\"event_id\":\"$EVENT\",\"seat_numbers\":[\"$SEAT2\"]}")
 check "user1 reserves $SEAT2" "$(settle "$code" "$T1" /tmp/smoke_body)" ok
@@ -132,6 +133,13 @@ code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/bookings/reserve
 check "user1 reserves" "$(settle "$code" "$T1" /tmp/smoke_body)" ok
 check "user2 is let in" "$(room "$T2" .admitted)" true
 check "admin turns the waiting room off" "$(req "${AUTH[@]}" -X PUT "$BASE/api/v1/events/$EVENT/waiting-room" -d '{"size":0}')" 200
+
+# The AI's words change every time, so only the door is checked. 503 = no Gemini key, or its free limit is used up
+CHAT='{"messages":[{"role":"user","text":"What shows are coming up?"}]}'
+check "assistant needs a login" "$(req -X POST "$BASE/api/v1/assistant/chat" -d "$CHAT")" 401
+code=$(req -H "Authorization: Bearer $T1" -X POST "$BASE/api/v1/assistant/chat" -d "$CHAT")
+echo "  INFO  assistant: $([ "$code" = 200 ] && echo on || echo "off or busy ($code)")"
+check "assistant answers, or says it can't" "$([[ $code == 200 || $code == 503 ]] && echo ok || echo "http $code")" ok
 
 check "non-admin cannot delete event" "$(req -H "Authorization: Bearer $T1" -X DELETE "$BASE/api/v1/events/$EVENT")" 403
 check "delete event with a sale is refused" "$(req "${AUTH[@]}" -X DELETE "$BASE/api/v1/events/$EVENT")" 409

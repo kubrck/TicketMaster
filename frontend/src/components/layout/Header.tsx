@@ -6,6 +6,7 @@ import { Link, NavLink, useNavigate } from 'react-router-dom';
 import { LogOut, Menu, X } from 'lucide-react';
 import { useState, useCallback } from 'react';
 import { useAuth } from '@/context/AuthContext';
+import { Assistant } from '@/components/Assistant';
 import { Button } from '@/components/ui';
 import { ThemeToggle } from './ThemeToggle';
 import styles from './Header.module.css';
@@ -84,6 +85,8 @@ export function Header() {
           </nav>
 
           <div className={styles.headerTools}>
+            {/* A new key per account, so logging out clears the chat */}
+            <Assistant key={user?.id ?? 'signed-out'} />
             <ThemeToggle />
             <button
               type="button"

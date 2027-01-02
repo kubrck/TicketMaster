@@ -167,6 +167,26 @@ export type StartPaymentResponse =
   | { simulated: true }
   | { simulated?: false; order_id: string; key_id: string; status: string; amount: number; currency: string };
 
+// One line of the chat with the booking assistant
+export interface AssistantMessage {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+// Places to sit that the assistant found. Nothing is held until the fan clicks.
+export interface SeatCard {
+  event_id: string;
+  event_title: string;
+  event_date: string;
+  has_waiting_room: boolean; // then seats can only be held from the event page
+  options: { seat_numbers: string[]; total_price: number }[];
+}
+
+export interface AssistantReply {
+  text: string;
+  cards: SeatCard[];
+}
+
 // API Error response
 export interface ApiError {
   error: string;

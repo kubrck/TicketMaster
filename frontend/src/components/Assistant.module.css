@@ -1,0 +1,259 @@
+.launcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.5rem;
+  padding: 0 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 0.875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.launcher:hover {
+  background: var(--accent-hover);
+}
+
+/* On a phone only the icon shows; the text still names the button for screen readers */
+@media (max-width: 479px) {
+  .launcherText {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+.launcher svg,
+.send svg {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+/* Hangs from the sticky header, over the ticket panel but clear of the seat map */
+.panel {
+  position: absolute;
+  top: calc(100% + 0.75rem);
+  right: var(--gutter);
+  display: flex;
+  flex-direction: column;
+  width: min(24rem, calc(100vw - 2 * var(--gutter)));
+  max-height: min(36rem, calc(100dvh - 6rem)); /* grows with the chat, then scrolls */
+  overflow: hidden;
+  background: var(--paper);
+  border: 1.5px solid var(--ink);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
+
+.panel p {
+  margin: 0;
+}
+
+.panel a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.panelHeader {
+  padding: 0.875rem 1rem;
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.title {
+  font-family: var(--font-display);
+  font-size: 1.375rem;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+
+.subtitle {
+  font-size: 0.8125rem;
+  color: var(--inverse-muted);
+}
+
+.signedOut {
+  display: grid;
+  gap: 1rem;
+  justify-items: start;
+  padding: 1.25rem 1rem;
+}
+
+.chat {
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.examples {
+  display: grid;
+  gap: 0.5rem;
+  color: var(--ink-2);
+  font-size: 0.875rem;
+}
+
+.example {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.example:hover {
+  border-color: var(--ink);
+}
+
+.fromFan,
+.fromAssistant {
+  display: grid;
+  gap: 0.5rem;
+  max-width: 100%;
+}
+
+.fromFan {
+  justify-items: end;
+}
+
+.text {
+  max-width: 88%;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-md);
+  background: var(--card);
+  font-size: 0.9375rem;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.fromFan .text {
+  background: var(--paper-sunk);
+}
+
+.thinking {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  color: var(--ink-2);
+}
+
+.error {
+  font-size: 0.875rem;
+  color: var(--accent);
+}
+
+.card {
+  display: grid;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.cardHeader {
+  display: grid;
+  padding: 0.625rem 0.75rem;
+  border-bottom: 2px dashed var(--line-strong);
+}
+
+.cardHeader span {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--ink-2);
+}
+
+.options {
+  list-style: none;
+}
+
+.option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.625rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.seats,
+.total {
+  display: block;
+}
+
+.seats {
+  font-weight: 600;
+}
+
+.total {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  color: var(--ink-2);
+}
+
+.held {
+  padding: 0.75rem;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.held a {
+  color: inherit;
+}
+
+.card .error {
+  padding: 0.625rem 0.75rem 0;
+}
+
+.map {
+  padding: 0.625rem 0.75rem;
+  font-size: 0.875rem;
+}
+
+.notice {
+  padding: 0.5rem 0.75rem 0;
+  border-top: 1px solid var(--line-strong);
+  font-size: 0.75rem;
+  color: var(--ink-2);
+}
+
+.form {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem 0.75rem;
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  color: var(--ink);
+  font: inherit; /* 16px, so phones don't zoom in on focus */
+}
+
+.send {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.send:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

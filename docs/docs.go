@@ -290,6 +290,81 @@ const docTemplate = `{
                 }
             }
         },
+        "/assistant/chat": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Answers the last message, using the earlier ones as context. It can look up events, free seats and the caller's own bookings, but can't hold, pay for or cancel anything: each card lists seats to send to /bookings/reserve.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "assistant"
+                ],
+                "summary": "Ask the booking assistant",
+                "parameters": [
+                    {
+                        "description": "The last messages, oldest first, ending with the question (up to 500 characters)",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/models.AssistantRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/models.AssistantReply"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request body",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too many messages from this IP",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "The assistant is off, too slow or failing",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/auth/google": {
             "post": {
                 "description": "Exchanges a Google ID token for this API's JWT. Links an existing account with the same email only if Google has verified that email; otherwise creates an account.",
@@ -2198,6 +2273,60 @@ const docTemplate = `{
                 }
             }
         },
+        "models.AssistantMessage": {
+            "type": "object",
+            "required": [
+                "role",
+                "text"
+            ],
+            "properties": {
+                "role": {
+                    "type": "string",
+                    "enum": [
+                        "user",
+                        "assistant"
+                    ]
+                },
+                "text": {
+                    "type": "string",
+                    "maxLength": 2000
+                }
+            }
+        },
+        "models.AssistantReply": {
+            "type": "object",
+            "properties": {
+                "cards": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.SeatCard"
+                    }
+                },
+                "text": {
+                    "type": "string"
+                }
+            }
+        },
+        "models.AssistantRequest": {
+            "type": "object",
+            "required": [
+                "messages"
+            ],
+            "properties": {
+                "messages": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/definitions/models.AssistantMessage"
+                    }
+                },
+                "time_zone": {
+                    "description": "e.g. Asia/Kolkata, so \"Saturday\" means the fan's Saturday",
+                    "type": "string"
+                }
+            }
+        },
         "models.AuthResponse": {
             "type": "object",
             "properties": {
@@ -2535,6 +2664,44 @@ const docTemplate = `{
                 },
                 "status": {
                     "$ref": "#/definitions/models.SeatStatus"
+                }
+            }
+        },
+        "models.SeatCard": {
+            "type": "object",
+            "properties": {
+                "event_date": {
+                    "type": "string"
+                },
+                "event_id": {
+                    "type": "string"
+                },
+                "event_title": {
+                    "type": "string"
+                },
+                "has_waiting_room": {
+                    "description": "then seats can only be held from the event page",
+                    "type": "boolean"
+                },
+                "options": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.SeatOption"
+                    }
+                }
+            }
+        },
+        "models.SeatOption": {
+            "type": "object",
+            "properties": {
+                "seat_numbers": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "total_price": {
+                    "type": "number"
                 }
             }
         },
