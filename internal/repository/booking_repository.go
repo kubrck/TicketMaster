@@ -247,7 +247,8 @@ func (r *BookingRepository) FindByUserID(userID uuid.UUID) ([]*models.BookingWit
 		WHERE b.user_id = $1
 		ORDER BY b.created_at DESC
 	`
-	rows, err := database.GetReadDB().Query(query, userID)
+	// From the primary: a hold made a moment ago must be there, and the replica can lag.
+	rows, err := database.DB.Query(query, userID)
 	if err != nil {
 		return nil, err
 	}

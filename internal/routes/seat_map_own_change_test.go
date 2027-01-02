@@ -107,6 +107,9 @@ func TestSeatMapShowsOwnChange(t *testing.T) {
 	if got := seatStatus(token); got != "reserved" {
 		t.Errorf("the buyer's own map says %s, want reserved", got)
 	}
+	if w := send("GET", "/bookings/my-bookings", token, ""); w.Code != 200 || !strings.Contains(w.Body.String(), "R1-S1") {
+		t.Errorf("My Tickets misses the new hold: %d %s", w.Code, w.Body)
+	}
 	// Nobody else is sent to the primary, and an unusable token still gets the public map.
 	for name, other := range map[string]string{"no login": "", "bad token": "nonsense"} {
 		if got := seatStatus(other); got != "available" {
